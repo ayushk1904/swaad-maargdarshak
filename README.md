@@ -2,15 +2,15 @@
 
 A multilingual cooking web app with local AI recipe generation, step-by-step guidance, camera-assisted conversations, YouTube tutorial matching, accounts, and a MongoDB-backed community.
 
-[Open the live app](https://circle-nectar-carrousel.ngrok-free.dev) · [GitHub repository](https://github.com/ayushk1904/swaad-maargdarshak)
+[Open Swaad Maargdarshak](https://punk-referred-books-opportunities.trycloudflare.com) · [GitHub repository](https://github.com/ayushk1904/swaad-maargdarshak)
 
-The public endpoint was verified on 5 December 2026 and forwards to `http://127.0.0.1:8787`. It is available while the host computer, Node server, Ollama and ngrok remain running.
+Swaad uses its own Cloudflare Quick Tunnel forwarding to `http://127.0.0.1:8787`. Keep the host computer, Node server, Ollama and cloudflared running. This temporary address changes when the Cloudflare tunnel restarts. The existing `circle-nectar-carrousel.ngrok-free.dev` address is reserved for **Manzil AI on port 8000**.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    Browser[Browser: HTML, CSS, JavaScript] -->|HTTPS| Tunnel[ngrok public endpoint]
+    Browser[Browser: HTML, CSS, JavaScript] -->|HTTPS| Tunnel[Swaad Cloudflare public endpoint]
     Tunnel -->|HTTP port 8787| App[Node.js HTTP server]
     Local[Local browser] --> App
     App --> Assets[index.html and src assets]
@@ -27,7 +27,7 @@ flowchart TD
     GitHub[GitHub source repository] -. checkout .-> App
 ```
 
-GitHub stores the source. The application runs on the host computer; ngrok exposes its Node server through an HTTPS URL. GitHub Pages cannot run the Node API or local Ollama models. The host, internet connection, Node, Ollama, and ngrok must remain running for public AI access. MongoDB must also be available for community features.
+GitHub stores the source. The application runs on the host computer; Cloudflare exposes its Node server through a separate HTTPS URL. GitHub Pages cannot run the Node API or local Ollama models. The host, internet connection, Node, Ollama, and cloudflared must remain running for public AI access. MongoDB must also be available for community features. Manzil AI runs independently on port 8000 through its existing ngrok address.
 
 | Layer | Implementation |
 | --- | --- |
@@ -37,7 +37,7 @@ GitHub stores the source. The application runs on the host computer; ngrok expos
 | Cooking AI | Ollama `qwen3.5:4b` for text and images; bounded conversation history |
 | Camera and voice | Browser `getUserMedia`, sampled JPEG frames, speech recognition where supported and speech synthesis |
 | Persistence | Local JSON accounts by default; MongoDB driver for optional Mongo accounts and community |
-| Sharing | ngrok HTTPS tunnel to the Node server |
+| Sharing | Dedicated Cloudflare Quick Tunnel to Swaad's Node server; Manzil keeps its ngrok endpoint |
 | Checks | Node test runner and UI smoke harness |
 
 ### Project structure
@@ -78,7 +78,7 @@ tests/                             UI, API, recipe, streaming and exposure check
 
 ## Local setup
 
-Use Node.js 22 or newer (validated with Node 24), npm and Ollama. Git and GitHub CLI are used for publishing; ngrok provides public access. MongoDB and a YouTube API key are optional integrations.
+Use Node.js 22 or newer (validated with Node 24), npm and Ollama. Git and GitHub CLI are used for publishing; cloudflared provides Swaad's public access. MongoDB and a YouTube API key are optional integrations.
 
 Run from this project folder:
 
@@ -163,7 +163,7 @@ The app uses descriptions, not watched videos or transcripts. Supported recipe l
 5. With `stream: true`, `/api/cooking/message` sends newline-delimited JSON records: `delta`, `done` or `error`. The browser reconstructs fragmented UTF-8, displays replies immediately and speaks complete sentences as they arrive.
 6. New questions cancel stale inference; spoken questions take priority over passive checks. Typed questions work without microphone/camera permissions.
 
-Camera and microphone access require HTTPS or localhost and browser permission. Speech recognition support varies and may use the browser vendor's service. AI inference runs on the host; camera frames travel through ngrok to that host. Appearance alone cannot establish allergens, hidden contents, exact temperatures or safe doneness.
+Camera and microphone access require HTTPS or localhost and browser permission. Speech recognition support varies and may use the browser vendor's service. AI inference runs on the host; camera frames travel through the public tunnel to that host. Appearance alone cannot establish allergens, hidden contents, exact temperatures or safe doneness.
 
 ### Community and persistence
 
@@ -231,33 +231,38 @@ git push
 
 Run `npm ci` and `npm test` before publishing changes. Tests use mocked Ollama and do not download AI models. Publishing source does not restart or deploy the app: pull updates on the host and restart Node to serve them. A GitHub Actions workflow can be added later using credentials with permission to write workflows.
 
-## Make the app public with ngrok
+## Separate public access for Swaad and Manzil
 
-Install ngrok and connect your account using the official setup instructions linked below. Configure its authtoken locally once:
+Keep the two apps on separate ports and hostnames:
 
-```powershell
-ngrok config add-authtoken <YOUR_NGROK_AUTHTOKEN>
-ngrok config check
-```
+| App | Local origin | Public access |
+| --- | --- | --- |
+| Swaad Maargdarshak | `http://127.0.0.1:8787` | Its own `trycloudflare.com` URL |
+| Manzil AI | `http://127.0.0.1:8000` | `https://circle-nectar-carrousel.ngrok-free.dev` |
 
-Keep the token outside the repository. With Ollama and Node running, start a second terminal:
+The current ngrok account is on the Free plan, which supplies one assigned development domain. A second custom ngrok hostname was rejected with `ERR_NGROK_313`. Swaad therefore uses Cloudflare Quick Tunnel, which needs no Cloudflare account or domain. Do not redirect Manzil's ngrok address to Swaad or enable endpoint pooling between these apps.
 
-```powershell
-ngrok http http://127.0.0.1:8787
-```
-
-Share the HTTPS forwarding URL displayed by ngrok. The browser uses its current origin for API requests, so frontend and backend use the same tunnel without changing client code. Expose only the Node port; keep Ollama port `11434`, MongoDB and ngrok's inspector private.
-
-To inspect the current public address locally:
+With Ollama and Swaad's Node server running, start Swaad's tunnel in a separate terminal:
 
 ```powershell
-(Invoke-RestMethod http://127.0.0.1:4040/api/tunnels).tunnels |
-  Select-Object public_url, @{Name='Upstream'; Expression={$_.config.addr}}
+cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8787 --protocol quic
 ```
 
-Open the public URL, then test login and recipe generation. An ngrok visitor interstitial may appear depending on account/plan. The endpoint address is assigned by ngrok; check it again after restarts. **Ctrl+C** in the foreground ngrok terminal stops public access. This link remains usable only while the host and processes are running; it is not permanent GitHub hosting.
+Share the HTTPS `trycloudflare.com` URL printed in the terminal. The browser uses its current origin for API requests, so UI and API use the same tunnel without client changes. Expose only Swaad's Node port; keep Ollama port `11434`, MongoDB and tunnel inspectors private.
 
-The assisted deployment started Node and ngrok as hidden background processes. Their local logs are `.runtime/server.log`, `.runtime/server-error.log`, `.runtime/ngrok.log` and `.runtime/ngrok-error.log`; process IDs are recorded in `.runtime/server.pid` and `.runtime/ngrok.pid`. These files are excluded from Git. Stop the corresponding running instances before starting replacements; otherwise the app port or ngrok endpoint will already be occupied. After a computer restart, start Ollama and use the foreground commands above to bring the app online again.
+This host uses QUIC because the HTTP/2 connection to Cloudflare's edge failed certificate verification; the QUIC tunnel connected successfully. TLS verification remains enabled. Both public app titles, Swaad's AI health, cooking NDJSON responses and private-file protection were checked through the separate public links on 5 December 2026.
+
+Quick Tunnels have no uptime guarantee, allow up to 200 concurrent in-flight requests, and do not support Server-Sent Events. This app uses NDJSON over fetch rather than SSE. The hostname changes each time the tunnel is created. For a stable address, configure a named Cloudflare Tunnel with a domain you control, or provision a separate ngrok domain on a suitable plan. Stop a foreground tunnel with **Ctrl+C**.
+
+Manzil's separate ngrok command is:
+
+```powershell
+ngrok http http://127.0.0.1:8000 --url https://circle-nectar-carrousel.ngrok-free.dev
+```
+
+Keep ngrok credentials outside the repository. Start only one instance of each intended endpoint; stop an existing instance before replacing it.
+
+The assisted deployment runs background processes. Swaad's logs are `.runtime/server.log`, `.runtime/server-error.log`, `.runtime/swaad-cloudflare.log` and `.runtime/swaad-cloudflare-error.log`; its PIDs are `.runtime/server.pid` and `.runtime/swaad-cloudflare.pid`. The Cloudflare hostname appears in the Cloudflare log. Manzil's separate ngrok logs/PID use `.runtime/manzil-ngrok*`. These files are excluded from Git. After reboot, start the apps and their respective tunnel commands again; update Swaad's shared link and this README with the newly generated hostname.
 
 ### Exposure boundaries
 
@@ -275,14 +280,16 @@ The smoke harness checks UI behavior. Test files run in isolated processes so mo
 
 | Symptom | Resolution |
 | --- | --- |
-| `EADDRINUSE` | Stop the old server, or change `PORT` and ngrok's upstream together |
+| `EADDRINUSE` | Stop the old Swaad server, or change its `PORT` and Cloudflare upstream together |
 | Ollama unavailable | Start Ollama; check `OLLAMA_BASE_URL`, `ollama list` and nested health details |
 | Missing model / unsupported camera | Pull the configured model; use a vision-capable model for images |
 | Recipe timeout | Allow a larger recipe deadline for cold loads; consider a smaller model |
 | Community unavailable | Check Mongo URI, database, network permissions and TLS; community requires Mongo even with file accounts |
 | Camera or voice unavailable | Use HTTPS/localhost, allow permissions, check browser support or type questions |
 | ngrok authentication error | Complete local ngrok account setup and check config; never commit its token |
-| ngrok gateway/upstream error | Confirm Node's port, the forwarding target and that the host is awake |
+| Cloudflare gateway/upstream error | Confirm Swaad runs on port 8787 and cloudflared remains connected |
+| Swaad URL changed | Read the new hostname from the cloudflared terminal/log after restart |
+| Manzil address shows Swaad | Restore ngrok to port 8000; use Cloudflare exclusively for Swaad |
 | GitHub device code expired | Run `gh auth login --web` again and approve the new code promptly |
 | Private file returns 403 | Expected protection; keep those paths private |
 
@@ -293,3 +300,5 @@ The smoke harness checks UI behavior. Test files run in isolated processes so mo
 - [YouTube caption authorization](https://developers.google.com/youtube/v3/docs/captions/download)
 - [GitHub CLI repository creation](https://cli.github.com/manual/gh_repo_create)
 - [ngrok setup](https://ngrok.com/docs/start), [agent CLI](https://ngrok.com/docs/gateway/agent/cli)
+- [ngrok domain restrictions](https://ngrok.com/docs/gateway/domains)
+- [Cloudflare Quick Tunnels and limitations](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)
