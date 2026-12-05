@@ -1,0 +1,289 @@
+﻿# Swaad Maargdarshak
+
+A multilingual cooking web app with local AI recipe generation, step-by-step guidance, camera-assisted conversations, YouTube tutorial matching, accounts, and a MongoDB-backed community.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    Browser[Browser: HTML, CSS, JavaScript] -->|HTTPS| Tunnel[ngrok public endpoint]
+    Tunnel -->|HTTP port 8787| App[Node.js HTTP server]
+    Local[Local browser] --> App
+    App --> Assets[index.html and src assets]
+    App --> Auth[Accounts and bearer tokens]
+    Auth --> File[Private .data/auth-users.json]
+    Auth -->|AUTH_STORAGE=mongo| Mongo[(MongoDB)]
+    App --> Recipe[Recipe service and validation]
+    Recipe -->|Optional descriptions| YouTube[YouTube Data API v3]
+    Recipe --> Ollama[Local Ollama: port 11434]
+    App --> Cooking[Cooking agent and in-memory sessions]
+    Cooking --> Ollama
+    App --> Community[Community controllers and services]
+    Community --> Mongo
+    GitHub[GitHub source repository] -. checkout .-> App
+```
+
+GitHub stores the source. The application runs on the host computer; ngrok exposes its Node server through an HTTPS URL. GitHub Pages cannot run the Node API or local Ollama models. The host, internet connection, Node, Ollama, and ngrok must remain running for public AI access. MongoDB must also be available for community features.
+
+| Layer | Implementation |
+| --- | --- |
+| Frontend | Buildless HTML, CSS and native JavaScript ES modules; responsive UI and client state |
+| Backend | Node built-in `node:http`; native `fetch`; no Express or frontend build step |
+| Recipe AI | Ollama `qwen2.5:7b`; JSON schema, normalization, validation, one repair attempt |
+| Cooking AI | Ollama `qwen3.5:4b` for text and images; bounded conversation history |
+| Camera and voice | Browser `getUserMedia`, sampled JPEG frames, speech recognition where supported and speech synthesis |
+| Persistence | Local JSON accounts by default; MongoDB driver for optional Mongo accounts and community |
+| Sharing | ngrok HTTPS tunnel to the Node server |
+| Checks | Node test runner and UI smoke harness |
+
+### Project structure
+
+```text
+index.html                         Browser entry point
+src/
+  main.js                          UI, auth, recipes, community, camera and calls
+  styles.css                       Responsive styling
+  call-utils.js                    Streaming parser, speech buffer, visual intent
+  assets/                          Browser images
+server/
+  index.js                         HTTP server, environment loader, auth and static files
+  routes/cooking.js                Sessions, step commands and streamed replies
+  routes/community.js              Authenticated community route dispatcher
+  ai/
+    agents/cookingAgent.js         Cooking model orchestration
+    prompts/cookingPrompt.js       Prompt construction and visual constraints
+    models/                        Model definitions; active sessions use sessionManager
+    services/ollamaService.js       Ollama transport, health, capabilities and warmup
+    services/recipeService.js       Recipe generation, checks, repair and cache
+    services/recipeNormalization.js Presentation normalization
+    services/recipeReferences.js    Optional YouTube description evidence
+    services/sessionManager.js     Active in-memory sessions and history
+  community/
+    controller.js                  HTTP input/output adapters
+    service.js                     Profiles, feeds, posts and interactions
+    validators.js                  Payload and pagination checks
+    db.js                          MongoDB connection
+    models.js                      Collections and indexes
+    mediaStorage.js                External URL / inline data URL adapter
+tests/                             UI, API, recipe, streaming and exposure checks
+.env.example                       Safe configuration template
+.env                               Private local configuration; Git ignored
+.data/                             Private local accounts; Git ignored
+.runtime/                          Optional process logs; Git ignored
+```
+
+## Local setup
+
+Use Node.js 22 or newer (validated with Node 24), npm and Ollama. Git and GitHub CLI are used for publishing; ngrok provides public access. MongoDB and a YouTube API key are optional integrations.
+
+Run from this project folder:
+
+```powershell
+npm ci
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+ollama pull qwen2.5:7b
+ollama pull qwen3.5:4b
+```
+
+Before public use, set a unique `AUTH_SECRET` in `.env`. Generate a value with:
+
+```powershell
+node -e "console.log(require('node:crypto').randomBytes(48).toString('hex'))"
+```
+
+Keep it private. Open Ollama's desktop app, or run `ollama serve` in a separate terminal if it is not already running. Then start the web app:
+
+```powershell
+npm start
+```
+
+Open **http://127.0.0.1:8787**. `npm run dev` and `npm run server` start the same server without automatic reloading. Stop with **Ctrl+C** and restart after changing `.env`.
+
+### Configuration
+
+The server reads `.env` from the working directory; existing process environment values take precedence. No hosted AI API key is required. Never commit secrets or saved user data.
+
+| Variable | Default / purpose |
+| --- | --- |
+| `PORT` | `8787`; Node HTTP port |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434`; backend-to-Ollama address |
+| `OLLAMA_MODEL` | `qwen2.5:7b`; recipe model |
+| `OLLAMA_VISION_MODEL` | `qwen3.5:4b`; vision model |
+| `OLLAMA_CALL_MODEL` | Falls back to vision model; conversation and camera model |
+| `OLLAMA_TIMEOUT_MS` | `300000`; general Ollama deadline |
+| `OLLAMA_RECIPE_TIMEOUT_MS` | `45000`; total recipe budget, including reference lookup and repair |
+| `OLLAMA_CONTEXT_LENGTH` | `8192`; general default; recipes explicitly request 4096 |
+| `OLLAMA_CALL_CONTEXT_LENGTH` | `4096`; cooking context |
+| `OLLAMA_KEEP_ALIVE` | `20m`; keep models resident |
+| `YOUTUBE_API_KEY` | Optional; leave blank when unused |
+| `AUTH_SECRET` | Unique random private signing secret required for public use |
+| `AUTH_STORAGE` | `file` by default; `mongo` enables Mongo accounts |
+| `MONGODB_URI` | Required for community and Mongo accounts; keep credentials private |
+| `MONGODB_DB` | `swaad_maargdarshak` |
+| `MONGODB_SERVER_SELECTION_TIMEOUT_MS` | `8000` |
+| `MONGODB_CONNECT_TIMEOUT_MS` | `8000` |
+| `MONGODB_TLS_ALLOW_INVALID_CERTIFICATES` | `false`; keep certificate validation enabled |
+
+Model names must match `ollama list`. Camera requests require a vision-capable model. Cold starts and available RAM/VRAM determine latency. Increase `OLLAMA_RECIPE_TIMEOUT_MS` if cold recipe inference exceeds its budget, then restart Node.
+
+For community use, configure MongoDB and preferably `AUTH_STORAGE=mongo` so accounts and community share the `users` collection. If Mongo authentication cannot connect, the server falls back to file accounts. This can make the community Mongo user directory inconsistent with local accounts; verify database connectivity when enabling it.
+
+## Technical process
+
+### Accounts
+
+1. The browser submits registration or login JSON. The server normalizes email and validates fields.
+2. Passwords use salted PBKDF2-SHA256 with 120,000 iterations. Accounts go to `.data/auth-users.json` or MongoDB's `users` collection.
+3. The server issues an HS256 bearer token valid for seven days. The browser stores it in local storage under `swaad-auth-token` and sends it in `Authorization: Bearer <token>`.
+4. `/api/auth/me` verifies the token and loads the user; community routes require the same authentication.
+
+Local file writes are serialized within one process. The UI requires login before generating recipes, but the recipe and cooking HTTP routes currently do not enforce authentication, so public visitors can consume local inference resources directly.
+
+### Recipes
+
+1. `/api/recipe` receives dish, ingredients, language, servings, diet and skill. Request checks allow up to 40 ingredients, a dish name up to 180 characters, and servings clamped to 1–12. Explicit dietary conflicts are rejected.
+2. With a YouTube key, relevant public video descriptions are retrieved within a 1.5-second lookup budget and cached for one hour. Only substantive ingredient/method excerpts count as evidence; titles alone do not.
+3. Ollama receives a chef prompt and JSON schema, with a 4096-token context and 1800-token output budget.
+4. Presentation normalization and validation check dish identity, requested protein, diet, servings, measured ingredients and method structure. One repair is attempted within the same deadline. Persistent failures return an error instead of a demo recipe.
+5. The browser receives recipe, tutorials, used references, warnings and grounding information. Added staples and assumptions are displayed before cooking. Without useful evidence, the recipe states that it uses culinary knowledge.
+6. Successful recipes are cached for 15 minutes with up to 64 entries. Equivalent in-flight requests are shared; work is cancelled when no subscribers remain.
+
+The app uses descriptions, not watched videos or transcripts. Supported recipe languages are English, Hindi, Marathi, Tamil, Telugu, Bengali, Gujarati, Kannada, Malayalam and Punjabi.
+
+### Cooking, camera and streaming
+
+1. `/api/cooking/start` snapshots the recipe and creates a random session ID. In-memory sessions expire after two hours of inactivity, are capped at 100 and retain eight conversation turns. Restarting Node clears sessions and recipe caches.
+2. Next, previous, repeat and status commands run immediately without model inference. Other questions use the current step and bounded history.
+3. `/api/cooking/prepare` prewarms the call model. General questions use text; visual questions and **Inspect camera** attach a fresh sampled JPEG frame, up to 1280 pixels across.
+4. The backend sends base64 image content to a vision-capable Ollama model. This is sampled-frame analysis, not continuous video understanding.
+5. With `stream: true`, `/api/cooking/message` sends newline-delimited JSON records: `delta`, `done` or `error`. The browser reconstructs fragmented UTF-8, displays replies immediately and speaks complete sentences as they arrive.
+6. New questions cancel stale inference; spoken questions take priority over passive checks. Typed questions work without microphone/camera permissions.
+
+Camera and microphone access require HTTPS or localhost and browser permission. Speech recognition support varies and may use the browser vendor's service. AI inference runs on the host; camera frames travel through ngrok to that host. Appearance alone cannot establish allergens, hidden contents, exact temperatures or safe doneness.
+
+### Community and persistence
+
+Authenticated requests pass through routes, controllers, validators and services to MongoDB. Features include feeds, discovery, reels, search, profiles, follows, posts, likes, saves, shares and comments.
+
+Collections are `users`, `community_profiles`, `community_follows`, `community_posts`, `community_likes`, `community_saves` and `community_comments`. Unique/query/text indexes are created on first use, including usernames, follow pairs and like/save pairs.
+
+The media adapter stores external media URLs or inline data URLs as MongoDB metadata; it does not upload to an object store. Back up MongoDB and private local accounts separately from the Git repository.
+
+## API reference
+
+JSON request bodies are used throughout. Protected endpoints require a bearer token.
+
+| Method | Path | Purpose / access |
+| --- | --- | --- |
+| GET | `/api/health` | Public app/Ollama/model status and configuration flags |
+| POST | `/api/auth/register` | `{ name, email, password }` |
+| POST | `/api/auth/login` | `{ email, password }` |
+| GET | `/api/auth/me` | Current user; authenticated |
+| POST | `/api/recipe` | `{ dish, ingredients, language, servings, diet, skill }` |
+| POST | `/api/cooking/prepare` | Warm the call model |
+| POST | `/api/cooking/start` | `{ recipe }` |
+| POST | `/api/cooking/message` | `{ sessionId, message, imageData?, language?, mode?, stream? }` |
+| GET | `/api/community/feed`, `/api/community/discover`, `/api/community/reels`, `/api/community/search` | Community browsing; authenticated |
+| GET | `/api/community/profile/:id` | Read profile; authenticated |
+| PATCH | `/api/community/profile` | Update own profile; authenticated |
+| POST / DELETE | `/api/community/follow/:id` | Follow/unfollow; authenticated |
+| GET | `/api/community/followers/:id`, `/api/community/following/:id` | Follow lists; authenticated |
+| POST | `/api/community/posts` | Create post; authenticated |
+| POST / DELETE | `/api/community/posts/:id/like`, `/api/community/posts/:id/save` | Like/save or undo; authenticated |
+| POST | `/api/community/posts/:id/share` | Record share; authenticated |
+| GET / POST | `/api/community/posts/:id/comments` | List/create comments; authenticated |
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8787/api/health | ConvertTo-Json -Depth 6
+```
+
+Top-level `ok: true` means the app handled the health request. Check nested Ollama availability and installed-model flags for AI readiness. `mongoConfigured` indicates a URI is present, not a successful database connection.
+
+## Publish source on GitHub
+
+The public repository excludes `.env`, `.data`, `.runtime`, dependencies, logs and ngrok config. The dependency lockfile is committed for reproducible installs. No license has been selected; public visibility alone does not grant an open-source license.
+
+For a folder that is not yet a Git repository:
+
+```powershell
+git init -b main
+git add .
+git status --short
+git commit -m "Prepare Swaad Maargdarshak for public deployment"
+gh auth login --hostname github.com --git-protocol https --web
+gh repo create swaad-maargdarshak --public --source=. --remote=origin --push
+```
+
+Inspect staged files before committing. Complete GitHub's browser/device authorization without putting access tokens in project files. If the repository already exists, configure its URL as `origin` and push there instead of creating it again.
+
+For later updates:
+
+```powershell
+git add .
+git diff --cached --stat
+git commit -m "Describe your change"
+git push
+```
+
+Run `npm ci` and `npm test` before publishing changes. Tests use mocked Ollama and do not download AI models. Publishing source does not restart or deploy the app: pull updates on the host and restart Node to serve them. A GitHub Actions workflow can be added later using credentials with permission to write workflows.
+
+## Make the app public with ngrok
+
+Install ngrok and connect your account using the official setup instructions linked below. Configure its authtoken locally once:
+
+```powershell
+ngrok config add-authtoken <YOUR_NGROK_AUTHTOKEN>
+ngrok config check
+```
+
+Keep the token outside the repository. With Ollama and Node running, start a second terminal:
+
+```powershell
+ngrok http http://127.0.0.1:8787
+```
+
+Share the HTTPS forwarding URL displayed by ngrok. The browser uses its current origin for API requests, so frontend and backend use the same tunnel without changing client code. Expose only the Node port; keep Ollama port `11434`, MongoDB and ngrok's inspector private.
+
+To inspect the current public address locally:
+
+```powershell
+(Invoke-RestMethod http://127.0.0.1:4040/api/tunnels).tunnels |
+  Select-Object public_url, @{Name='Upstream'; Expression={$_.config.addr}}
+```
+
+Open the public URL, then test login and recipe generation. An ngrok visitor interstitial may appear depending on account/plan. The endpoint address is assigned by ngrok; check it again after restarts. **Ctrl+C** in the foreground ngrok terminal stops public access. This link remains usable only while the host and processes are running; it is not permanent GitHub hosting.
+
+### Exposure boundaries
+
+Only `index.html` and browser assets under `src/` are served publicly. Requests for secrets, saved accounts, Git files, backend code, dependencies and other repository files return 403; missing allowed assets return 404. Git ignore rules separately exclude private data from commits.
+
+This is a single-host demo deployment. The app currently has permissive CORS, public inference routes, no rate limiting, no account recovery/token revocation and in-memory cooking state. Broader unattended hosting needs authentication on inference routes, request/concurrency limits and durable session planning. Rotating `AUTH_SECRET` invalidates existing tokens. Avoid using sensitive real account data in a public demo.
+
+## Verification and troubleshooting
+
+```powershell
+npm test
+```
+
+The smoke harness checks UI behavior. Test files run in isolated processes so mocked providers, model caches and environment changes do not leak between files. Checks cover recipe validation/normalization, mocked Ollama API integration, vision capabilities, cancellation, streaming, speech buffering and private-file exposure. They require no downloaded models or API keys and do not certify live model quality or MongoDB connectivity.
+
+| Symptom | Resolution |
+| --- | --- |
+| `EADDRINUSE` | Stop the old server, or change `PORT` and ngrok's upstream together |
+| Ollama unavailable | Start Ollama; check `OLLAMA_BASE_URL`, `ollama list` and nested health details |
+| Missing model / unsupported camera | Pull the configured model; use a vision-capable model for images |
+| Recipe timeout | Allow a larger recipe deadline for cold loads; consider a smaller model |
+| Community unavailable | Check Mongo URI, database, network permissions and TLS; community requires Mongo even with file accounts |
+| Camera or voice unavailable | Use HTTPS/localhost, allow permissions, check browser support or type questions |
+| ngrok authentication error | Complete local ngrok account setup and check config; never commit its token |
+| ngrok gateway/upstream error | Confirm Node's port, the forwarding target and that the host is awake |
+| GitHub device code expired | Run `gh auth login --web` again and approve the new code promptly |
+| Private file returns 403 | Expected protection; keep those paths private |
+
+## References
+
+- [Ollama chat API](https://docs.ollama.com/api/chat), [streaming](https://docs.ollama.com/capabilities/streaming), [keep-alive](https://docs.ollama.com/faq)
+- [Qwen 2.5](https://ollama.com/library/qwen2.5), [Qwen 3.5](https://ollama.com/library/qwen3.5)
+- [YouTube caption authorization](https://developers.google.com/youtube/v3/docs/captions/download)
+- [GitHub CLI repository creation](https://cli.github.com/manual/gh_repo_create)
+- [ngrok setup](https://ngrok.com/docs/start), [agent CLI](https://ngrok.com/docs/gateway/agent/cli)

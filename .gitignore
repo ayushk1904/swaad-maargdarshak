@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+node_modules/
+.data/
+.runtime/
+*.log
+ngrok.yml
+ngrok.yaml
+.DS_Store
+Thumbs.db

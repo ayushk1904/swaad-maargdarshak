@@ -1,0 +1,165 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { needsVisualContext, createSentenceBuffer, readCallStream } from '../src/call-utils.js';
+
+const source = fs.readFileSync(new URL('../src/main.js', import.meta.url), 'utf8')
+  .replace(/^import .*?;\r?\n/gm, '');
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+async function until(predicate, message) {
+  for (let attempt = 0; attempt < 30; attempt++) {
+    if (predicate()) return;
+    await tick();
+  }
+  assert.fail(message);
+}
+
+function callStream() {
+  let controller;
+  const stream = new ReadableStream({ start(value) { controller = value; } });
+  const encoder = new TextEncoder();
+  return {
+    response: new Response(stream, { headers: { 'Content-Type': 'application/x-ndjson' } }),
+    send(event) { controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`)); },
+    close() { controller.close(); }
+  };
+}
+
+function createUI(fetchImpl, mediaImpl = async () => ({ getTracks: () => [] })) {
+  const timers = new Map();
+  let nextTimer = 0;
+  const root = { innerHTML: '' };
+  const spoken = [];
+  const speech = {
+    cancelled: 0,
+    speak(utterance) { spoken.push(utterance); },
+    // Browsers need not dispatch onend when cancel() clears queued utterances.
+    cancel() { this.cancelled++; }
+  };
+  class Utterance {
+    constructor(text) { this.text = text; }
+  }
+  const context = {
+    needsVisualContext, createSentenceBuffer, readCallStream,
+    console, URL, performance, AbortController, Response, TextDecoder,
+    SpeechSynthesisUtterance: Utterance, speechSynthesis: speech,
+    fetch: fetchImpl,
+    setTimeout(callback) { const id = ++nextTimer; timers.set(id, callback); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    clearInterval() {},
+    localStorage: { getItem: () => null },
+    window: {
+      location: { protocol: 'http:', hostname: '127.0.0.1', origin: 'http://127.0.0.1:8787', port: '8787' },
+      addEventListener() {}, matchMedia: () => ({ matches: false }), speechSynthesis: speech
+    },
+    document: {
+      getElementById: (id) => id === 'root' ? root : null,
+      querySelector: () => null, querySelectorAll: () => []
+    },
+    navigator: { mediaDevices: { getUserMedia: mediaImpl } }
+  };
+  vm.createContext(context);
+  vm.runInContext(source, context);
+  vm.runInContext(`
+    state.currentSessionId = 'test-session';
+    state.cameraCallActive = true;
+    state.recipe = { title: 'Test curry', steps: ['Stir gently.', 'Simmer the curry.'] };
+  `, context);
+  return {
+    spoken, speech, timers,
+    run: (code) => vm.runInContext(code, context),
+    state: () => vm.runInContext('state', context)
+  };
+}
+
+test('a complete streamed sentence starts speech before the full reply arrives', { timeout: 2000 }, async () => {
+  const stream = callStream();
+  const ui = createUI(async (_url, options) => {
+    assert.equal(JSON.parse(options.body).stream, true);
+    assert.equal(JSON.parse(options.body).imageData, undefined);
+    return stream.response;
+  });
+  let completed = false;
+  const task = ui.run("processCameraMessage('How should I stir?')");
+  task.then(() => { completed = true; });
+  stream.send({ type: 'delta', text: 'Lower the heat. ' });
+  await until(() => ui.spoken.length === 1, 'The first sentence was not spoken while the stream was open.');
+  assert.equal(ui.spoken[0].text, 'Lower the heat.');
+  assert.equal(completed, false);
+  assert.equal(ui.state().cameraReply, 'Lower the heat. ');
+
+  stream.send({ type: 'delta', text: 'Stir gently.' });
+  stream.send({ type: 'done', aiReply: 'Lower the heat. Stir gently.', currentStep: 0 });
+  stream.close();
+  await until(() => ui.spoken.length === 2, 'The final buffered sentence was not spoken.');
+  assert.equal(completed, false, 'The turn should remain active until queued speech finishes.');
+  ui.spoken.forEach((utterance) => utterance.onend());
+  await task;
+  assert.equal(ui.state().cameraBusy, false);
+  assert.equal(ui.state().cameraReply, 'Lower the heat. Stir gently.');
+});
+
+test('cancelling settles pending speech even when speechSynthesis.cancel emits no end event', { timeout: 2000 }, async () => {
+  const ui = createUI(() => assert.fail('No network request expected.'));
+  const speechTask = ui.run('createCallSpeech(cameraTurn)');
+  speechTask.push('Stir the onions gently. ');
+  assert.equal(ui.spoken.length, 1);
+  let settled = false;
+  const done = speechTask.finish().then(() => { settled = true; });
+  await tick();
+  assert.equal(settled, false);
+
+  ui.run('cancelCallTurn()');
+  await done;
+  assert.equal(settled, true);
+  assert.equal(ui.speech.cancelled, 1);
+  assert.equal(ui.state().cameraBusy, false);
+});
+
+test('cancelled turn ignores late buffered reply chunks and final response', { timeout: 2000 }, async () => {
+  const stream = callStream();
+  let signal;
+  // Deliberately keep delivering buffered data after abort to exercise the turn guard.
+  const ui = createUI(async (_url, options) => { signal = options.signal; return stream.response; });
+  const task = ui.run("processCameraMessage('How long should I stir?')");
+  stream.send({ type: 'delta', text: 'An unfinished reply ' });
+  await until(() => ui.state().cameraReply === 'An unfinished reply ', 'The first delta was not received.');
+  ui.run("cancelCallTurn(); state.cameraReply = 'A newer turn has priority.';");
+  assert.equal(signal.aborted, true);
+  stream.send({ type: 'delta', text: 'must not replace the new reply. ' });
+  stream.send({ type: 'done', aiReply: 'Stale final reply', currentStep: 1 });
+  stream.close();
+  await task;
+  assert.equal(ui.state().cameraReply, 'A newer turn has priority.');
+  assert.equal(ui.state().completedSteps.length, 0);
+  assert.equal(ui.spoken.length, 0);
+  assert.equal(ui.state().cameraBusy, false);
+});
+
+test('ending a call during model preparation never requests camera or microphone access', { timeout: 2000 }, async () => {
+  const preparing = deferred();
+  let cameraRequests = 0, prepareRequests = 0;
+  const ui = createUI(async (url) => {
+    assert.ok(url.endsWith('/api/cooking/prepare'));
+    prepareRequests++;
+    return preparing.promise;
+  }, async () => { cameraRequests++; return { getTracks: () => [] }; });
+  ui.run('state.cameraCallActive = false');
+  const task = ui.run('startAiVideoCall()');
+  await until(() => prepareRequests === 1, 'The model preparation request did not start.');
+  ui.run('stopAiVideoCall()');
+  preparing.resolve(Response.json({ ready: true }));
+  await task;
+  assert.equal(cameraRequests, 0);
+  assert.equal(ui.state().cameraCallActive, false);
+  assert.equal(ui.state().cameraActive, false);
+  assert.equal(ui.state().cameraStatus, 'Call ended');
+});
