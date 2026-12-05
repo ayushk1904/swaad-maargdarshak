@@ -20,6 +20,9 @@ test('public server serves browser assets and blocks private project files', asy
     assert.deepEqual(await response.json(), { message: 'Forbidden' });
   }
   const missing = await fetch(`${base}/src/missing.js`);
+  for (const privatePath of ['/kitchen_vision.py', '/requirements.txt', '/.venv/pyvenv.cfg']) {
+    assert.equal((await fetch(`${base}${privatePath}`)).status, 403);
+  }
   assert.equal(missing.status, 404);
   assert.deepEqual(await missing.json(), { message: 'Not found' });
 });

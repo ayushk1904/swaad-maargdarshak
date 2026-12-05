@@ -1,0 +1,9 @@
+torch>=2.9,<3
+torchvision>=0.24,<1
+transformers>=4.57,<5
+opencv-python>=4.12,<5
+numpy>=2,<3
+Pillow>=11,<13
+safetensors>=0.5,<1
+truststore>=0.10,<1
+scipy>=1.15,<2

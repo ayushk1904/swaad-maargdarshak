@@ -1780,4 +1780,38 @@ footer b { font-size: 17px; }
 .recipe-evidence li { font-size: 14px; line-height: 1.7; margin-top: 8px; }
 .recipe-evidence li span { color: var(--muted); }
 #camera-reply { white-space: pre-wrap; }
+#camera-preview { object-fit: contain; background: #0e100f; }
+.camera-options { grid-column: 1 / -1; display: grid; gap: 12px; min-width: 0; }
+.camera-options label { display: flex; align-items: center; gap: 10px; color: var(--ink, #f2e9de); font-size: 15px; }
+.camera-options input[type="checkbox"] { width: 18px; height: 18px; accent-color: #c67a4c; }
+.camera-options p, .detection-inventory { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.6; }
+.detection-inventory:not(:empty) { padding: 12px 14px; border: 1px solid #5a6956; border-radius: 12px; color: #d7eacb; }
+.detection-snapshot { position: relative; max-width: 680px; width: 100%; border: 1px solid #53674f; border-radius: 12px; overflow: hidden; }
+.detection-snapshot[hidden], #transcript-confirmation[hidden] { display: none; }
+.detection-snapshot img { width: 100%; height: auto; display: block; }
+.detection-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.detection-overlay rect { fill: none; stroke: #b4f29a; stroke-width: 2; vector-effect: non-scaling-stroke; }
+.detection-overlay text { fill: white; stroke: #142017; stroke-width: 4px; paint-order: stroke; font: 22px system-ui, sans-serif; }
+.camera-response { grid-column: 1 / -1; min-width: 0; }
+#transcript-confirmation { border: 1px solid #d7a85f; padding: 14px; border-radius: 12px; }
+#transcript-confirmation .camera-button { margin: 8px 8px 0 0; }
+.camera-view-open { overflow: hidden; }
+.camera-assistant.camera-full-view {
+  position: fixed; inset: 0; z-index: 10000; margin: 0; width: 100%; height: 100dvh;
+  overflow: auto; overscroll-behavior: contain; border: 0; border-radius: 0;
+  padding: max(18px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(18px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  display: flex; flex-direction: column; align-items: stretch; gap: 16px; background: #151713;
+}
+.camera-full-view .camera-copy { flex: 0 0 auto; }
+.camera-full-view .camera-copy h3 { font-size: 24px; }
+.camera-full-view .camera-copy p { display: none; }
+.camera-full-view .camera-stage { flex: 0 0 auto; height: min(65dvh, 850px); aspect-ratio: auto; }
+.camera-full-view .camera-controls { display: flex; flex-flow: row wrap; gap: 10px; align-items: center; position: sticky; bottom: 0; z-index: 2; background: #151713; padding: 10px 0; }
+.camera-full-view .detection-snapshot { max-width: 420px; }
+@media (max-width: 600px) {
+  .camera-assistant.camera-full-view { padding: 14px; }
+  .camera-full-view .camera-stage { height: 52dvh; }
+  .camera-full-view .camera-button { width: auto; flex: 1 1 40%; font-size: 13px; padding: 12px; }
+  .camera-options label { align-items: flex-start; }
+}
 @media (max-width: 600px) { .recipe-evidence { padding: 24px 18px; } }

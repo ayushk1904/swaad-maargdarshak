@@ -36,6 +36,7 @@ test('recipe and cooking APIs use Ollama and handle provider failures', async (t
   await once(ollama, 'listening');
   t.after(() => new Promise((resolve) => ollama.close(resolve)));
   process.env.PORT = '0';
+  process.env.KITCHEN_VISION_ENABLED = 'false';
   process.env.OLLAMA_BASE_URL = `http://127.0.0.1:${ollama.address().port}`;
   process.env.OLLAMA_MODEL = 'qwen-test:7b';
   process.env.OLLAMA_VISION_MODEL = 'qwen-vision:test';

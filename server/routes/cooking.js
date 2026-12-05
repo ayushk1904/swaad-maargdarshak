@@ -1,6 +1,7 @@
 ﻿import crypto from 'node:crypto';
 import { createSession, getSession, advanceStep, rememberTurn } from '../ai/services/sessionManager.js';
 import { askCookingAgent } from '../ai/agents/cookingAgent.js';
+import { kitchenVision } from '../ai/services/kitchenVisionService.js';
 
 function requestError(status, message) {
   return Object.assign(new Error(message), { status, publicMessage: message });
@@ -72,6 +73,17 @@ export async function handleCookingMessage(sessionId, message, context = {}) {
     finished: session.finished
   };
   try {
+    let vision;
+    if (context.imageData && context.useKitchenVision) {
+      try {
+        vision = await kitchenVision.detect(context.imageData, { signal });
+        requestContext.detections = vision;
+      } catch (error) {
+        signal.throwIfAborted();
+        vision = { status: 'unavailable', message: error.publicMessage || 'Ingredient detector unavailable; using the current image only.' };
+      }
+      await context.onVision?.(vision);
+    }
     const aiResponse = await askCookingAgent(session.recipe, session.currentStep, message.trim(), requestContext);
     signal.throwIfAborted();
     const reply = aiResponse.reply.trim();
@@ -79,7 +91,7 @@ export async function handleCookingMessage(sessionId, message, context = {}) {
     if (!silent) rememberTurn(session, message, reply, { visual: Boolean(context.imageData), mode: context.mode });
     if (!silent && context.mode === 'watch' && context.onChunk) await context.onChunk(reply);
     return { currentStep: session.currentStep, instruction: session.recipe.steps[session.currentStep],
-      aiReply: silent ? '' : reply, silent, visual: Boolean(context.imageData) };
+      aiReply: silent ? '' : reply, silent, visual: Boolean(context.imageData), ...(vision ? { vision } : {}) };
   } finally {
     if (session.activeRequest?.id === request.id) session.activeRequest = null;
   }

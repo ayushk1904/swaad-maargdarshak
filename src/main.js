@@ -35,6 +35,9 @@ let cameraSpeechTimer = null;
 let cameraSpeechTask = null;
 let recipeRequest = null;
 let recipeProgressTimer = null;
+let detectionTimer = null;
+let detectionRequest = null;
+let detectionGeneration = 0;
 
 const state = {
   ingredients: ['Onion', 'Tomato', 'Potato'],
@@ -57,6 +60,14 @@ const state = {
   callPreparing: false,
   callReady: false,
   cameraLatency: '',
+  cameraFullView: false,
+  cameraOpenFull: false,
+  autoDetect: true,
+  detectionResult: null,
+  detectionFrame: '',
+  detectionStatus: 'Ingredient detection starts with the call.',
+  pendingTranscript: '',
+  voiceStatus: '',
   currentSessionId: null,
   language: 'en',
   diet: 'No restriction',
@@ -134,6 +145,13 @@ render();
 restoreSession();
 window.addEventListener('scroll', handleCommunityScroll, { passive: true });
 window.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && state.cameraFullView) setCameraFullView(false);
+  if (event.key === 'Tab' && state.cameraFullView) {
+    const controls = Array.from(document.getElementById('camera-call')?.querySelectorAll('button:not([disabled]), input:not([disabled]), a[href]') || []).filter((element) => element.getClientRects().length);
+    const first = controls[0], last = controls.at(-1);
+    if (first && event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (last && !event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  }
   if (event.key === 'Escape' && state.menuOpen) {
     toggleNavigation(false);
     document.querySelector('.menu-toggle')?.focus();
@@ -141,9 +159,11 @@ window.addEventListener('keydown', (event) => {
 });
 
 function render() {
+  if (state.view !== 'home') state.cameraFullView = false;
   if (state.view !== 'home' && (state.cameraCallActive || state.callStarting || state.cameraBusy)) {
     cancelCallTurn(); stopCameraStream();
     state.cameraCallActive = false; state.cameraActive = false;
+    state.cameraFullView = false; stopKitchenDetection();
   }
   const content = state.view === 'auth'
     ? authTemplate()
@@ -166,6 +186,9 @@ function render() {
   `;
   bindEvents();
   attachCameraStream();
+  updateCallUI();
+  applyCameraView();
+  renderKitchenDetections();
 }
 
 function headerTemplate() {
@@ -946,7 +969,7 @@ function recipeTemplate() {
         <p>${escapeHtml(recipe.grounding?.label || 'Generated from culinary knowledge; verify ingredients and equipment before starting.')}</p>
         ${recipe.references?.length ? `<ul>${recipe.references.map((source) => `<li><a href="${escapeAttr(source.url)}" target="_blank" rel="noreferrer">${escapeHtml(source.title)} - ${escapeHtml(source.channelTitle)}</a><span> Published description used; video not watched.</span></li>`).join('')}</ul>` : ''}
       </div>
-      <div class="camera-assistant">
+      <div id="camera-call" class="camera-assistant ${state.cameraFullView ? 'camera-full-view' : ''}" role="${state.cameraFullView ? 'dialog' : 'region'}" aria-label="Cooking video call" ${state.cameraFullView ? 'aria-modal="true"' : ''}>
         <div class="camera-copy">
           <span>${icon('camera')}</span>
           <div>
@@ -954,7 +977,7 @@ function recipeTemplate() {
             <p>Ask a cooking question or show what you're working with. For small chillies, spices, and labels, hold them close in good light and use Inspect camera.</p>
           </div>
         </div>
-        <div class="camera-stage">
+        <div class="camera-stage" id="camera-stage">
           <video id="camera-preview" autoplay muted playsinline></video>
           <div class="camera-placeholder ${state.cameraActive ? 'hidden' : ''}">
             ${icon('camera')}
@@ -967,9 +990,18 @@ function recipeTemplate() {
           </button>
           <button type="button" class="camera-button" data-action="inspect-camera" ${!state.cameraCallActive ? 'disabled' : ''}>${icon('search')} Inspect camera</button>
           <button type="button" class="camera-button" data-action="interrupt-call" ${!state.cameraCallActive ? 'disabled' : ''}>${icon('mic')} Ask another question</button>
+          <button id="camera-view-toggle" type="button" class="camera-button" data-action="camera-full-view" aria-pressed="${state.cameraFullView}">${state.cameraFullView ? 'Exit full camera view' : 'Full camera view'}</button>
           <span id="camera-status" class="call-status ${state.cameraListening ? 'listening' : ''}" role="status">
             ${state.callPreparing ? 'Warming up your cooking companion…' : state.callReady ? 'Companion ready' : 'Camera and mic start when the call begins'}
           </span>
+        </div>
+        <div class="camera-options">
+          <label><input id="camera-open-full" type="checkbox" ${state.cameraOpenFull ? 'checked' : ''}> Open full camera view when the call starts</label>
+          <label><input id="camera-auto-detect" type="checkbox" ${state.autoDetect ? 'checked' : ''}> Detect visible ingredients during the call</label>
+          <p id="detection-status" role="status">${escapeHtml(state.detectionStatus)}</p>
+          <div id="detection-inventory" class="detection-inventory"></div>
+          <div id="detection-snapshot" class="detection-snapshot" hidden><img id="detection-image" alt="Last analyzed camera snapshot"><svg id="detection-overlay" class="detection-overlay" aria-label="Possible kitchen objects in the analyzed snapshot" preserveAspectRatio="none"></svg></div>
+          <p class="camera-help">Detection labels are suggestions. Show one item close up for lookalikes, herbs, spices or unclear packaging.</p>
         </div>
         <form class="call-question" data-call-question-form>
           <label for="call-question">Ask your cooking companion</label><div class="add-row"><input id="call-question" name="question" maxlength="1000" placeholder="e.g. Can I use curd instead of cream?" required><button type="submit">Ask chef</button></div>
@@ -979,6 +1011,8 @@ function recipeTemplate() {
           <p id="camera-transcript">${state.cameraTranscript ? `<b>You:</b> ${escapeHtml(state.cameraTranscript)}` : ''}</p>
           <p id="camera-reply" aria-live="off">${escapeHtml(state.cameraReply)}</p>
           <p id="camera-error" class="error" role="alert">${escapeHtml(state.cameraError)}</p>
+          <p id="voice-status" role="status">${escapeHtml(state.voiceStatus)}</p>
+          <div id="transcript-confirmation" ${state.pendingTranscript ? '' : 'hidden'}><p>I’m not sure I heard that correctly. Check the question field, or listen again.</p><button type="button" class="camera-button" data-action="confirm-transcript">Send heard question</button><button type="button" class="camera-button" data-action="retry-transcript">Listen again</button></div>
           <small id="camera-latency">${escapeHtml(state.cameraLatency)}</small>
         </div>
       </div>
@@ -1073,7 +1107,16 @@ function bindEvents() {
     const generateButton = document.querySelector('[data-action="generate"]');
     if (generateButton) generateButton.disabled = state.loading || Boolean(state.user && !state.ingredients.length && !state.dish.trim());
   });
-  languageInput?.addEventListener('change', (event) => state.language = event.target.value);
+  languageInput?.addEventListener('change', (event) => {
+    state.language = event.target.value;
+    if (state.cameraCallActive) { cancelCallTurn(); listenDuringCall(); }
+  });
+  document.getElementById('camera-open-full')?.addEventListener('change', (event) => { state.cameraOpenFull = event.target.checked; });
+  document.getElementById('camera-auto-detect')?.addEventListener('change', (event) => {
+    state.autoDetect = event.target.checked;
+    if (state.autoDetect && state.cameraCallActive) scheduleKitchenDetection(100);
+    else stopKitchenDetection();
+  });
   dietInput?.addEventListener('change', (event) => state.diet = event.target.value);
 
   document.querySelectorAll('[data-action]').forEach((button) => {
@@ -1100,6 +1143,9 @@ function bindEvents() {
       if (action === 'stop-camera') stopAiVideoCall();
       if (action === 'inspect-camera') processCameraMessage('Inspect the current frame. Identify clearly visible ingredients, chillies, utensils and kitchen items, with positions. Say what is unclear; do not assume objects are present.', 'inspect');
       if (action === 'interrupt-call') { cancelCallTurn(); listenDuringCall(); }
+      if (action === 'camera-full-view') setCameraFullView(!state.cameraFullView);
+      if (action === 'confirm-transcript') { const question = document.getElementById('call-question')?.value || state.pendingTranscript; if (question.trim()) processCameraMessage(question.trim()); }
+      if (action === 'retry-transcript') { state.pendingTranscript = ''; updateCallUI(); listenDuringCall(); }
       if (action === 'copy-recipe') copyRecipe();
     });
   });
@@ -2019,6 +2065,84 @@ function authHeaders() {
   };
 }
 
+function setCameraFullView(expanded) {
+  state.cameraFullView = Boolean(expanded);
+  applyCameraView();
+  const button = document.getElementById('camera-view-toggle');
+  if (button) { button.textContent = expanded ? 'Exit full camera view' : 'Full camera view'; button.setAttribute('aria-pressed', String(expanded)); }
+  if (expanded) document.getElementById('camera-view-toggle')?.focus();
+}
+function applyCameraView() {
+  const panel = document.getElementById('camera-call');
+  panel?.classList.toggle('camera-full-view', state.cameraFullView);
+  panel?.setAttribute('role', state.cameraFullView ? 'dialog' : 'region');
+  if (state.cameraFullView) panel?.setAttribute('aria-modal', 'true');
+  else panel?.removeAttribute('aria-modal');
+  document.body?.classList.toggle('camera-view-open', state.cameraFullView);
+}
+
+function renderKitchenDetections() {
+  const status = document.getElementById('detection-status');
+  if (status) status.textContent = state.detectionStatus;
+  const result = state.detectionResult;
+  const snapshot = document.getElementById('detection-snapshot');
+  if (snapshot) snapshot.hidden = !result || !state.detectionFrame;
+  const inventory = document.getElementById('detection-inventory');
+  if (inventory) inventory.textContent = result ? (result.items || []).map((item) => `Possible ${item.label} × ${item.visible_count}`).join(' · ') || 'No clear matches. Move closer and improve the lighting.' : '';
+  const image = document.getElementById('detection-image');
+  if (image && state.detectionFrame && image.getAttribute('src') !== state.detectionFrame) image.src = state.detectionFrame;
+  const overlay = document.getElementById('detection-overlay');
+  if (!overlay || !result) { if (overlay) overlay.innerHTML = ''; return; }
+  overlay.setAttribute('viewBox', `0 0 ${result.width} ${result.height}`);
+  overlay.innerHTML = (result.detections || []).slice(0, 30).map((item) => {
+    const [x1, y1, x2, y2] = item.box_xyxy || [];
+    if (![x1, y1, x2, y2].every(Number.isFinite)) return '';
+    const label = `Possible ${item.label}${item.alternatives?.length ? ` / ${item.alternatives.join(' / ')}` : ''}`;
+    return `<g><rect x="${x1}" y="${y1}" width="${Math.max(0, x2-x1)}" height="${Math.max(0, y2-y1)}"/><text x="${x1+3}" y="${Math.max(20, y1-5)}">${escapeHtml(label)}</text></g>`;
+  }).join('');
+}
+function acceptKitchenDetections(result, frame) {
+  if (!result?.detections) { state.detectionStatus = result?.message || 'Ingredient detector unavailable. The assistant can still inspect the camera image.'; state.detectionResult = null; renderKitchenDetections(); return; }
+  state.detectionResult = result; state.detectionFrame = frame;
+  state.detectionStatus = `Analyzed snapshot · ${((result.inferenceMs || 0)/1000).toFixed(1)} s · labels are suggestions, not confirmed ingredients`;
+  renderKitchenDetections();
+}
+function stopKitchenDetection() {
+  detectionGeneration++;
+  clearTimeout(detectionTimer); detectionTimer = null;
+  detectionRequest?.abort(); detectionRequest = null;
+  state.detectionResult = null; state.detectionFrame = '';
+  state.detectionStatus = state.cameraCallActive ? 'Automatic detection paused.' : 'Ingredient detection starts with the call.';
+  renderKitchenDetections();
+}
+function scheduleKitchenDetection(delay = 8000) {
+  clearTimeout(detectionTimer);
+  if (state.cameraCallActive && state.autoDetect) detectionTimer = setTimeout(scanKitchenFrame, delay);
+}
+async function scanKitchenFrame() {
+  if (!state.cameraCallActive || !state.autoDetect) return;
+  if (state.cameraBusy || detectionRequest) { scheduleKitchenDetection(); return; }
+  const frame = captureCameraFrame(1280);
+  if (!frame) { scheduleKitchenDetection(1000); return; }
+  const generation = detectionGeneration;
+  const controller = new AbortController(); detectionRequest = controller;
+  state.detectionStatus = 'Scanning a camera snapshot…'; renderKitchenDetections();
+  try {
+    const response = await fetch(`${API_URL}/api/cooking/detect`, { method: 'POST', headers: authHeaders(), signal: controller.signal,
+      body: JSON.stringify({ sessionId: state.currentSessionId, imageData: frame }) });
+    const data = await readJsonResponse(response);
+    if (generation !== detectionGeneration || !state.cameraCallActive) return;
+    if (!response.ok) throw new Error(data.message || 'Detection is not ready yet.');
+    acceptKitchenDetections(data, frame);
+  } catch (error) {
+    if (controller.signal.aborted || generation !== detectionGeneration) return;
+    state.detectionStatus = error.message; renderKitchenDetections();
+  } finally {
+    if (detectionRequest === controller) detectionRequest = null;
+    if (generation === detectionGeneration) scheduleKitchenDetection();
+  }
+}
+
 function updateCallUI() {
   const toggle = document.getElementById('call-toggle');
   if (toggle) {
@@ -2033,6 +2157,9 @@ function updateCallUI() {
   for (const [id, value] of [['camera-transcript', state.cameraTranscript ? `You: ${state.cameraTranscript}` : ''], ['camera-reply', state.cameraReply], ['camera-error', state.cameraError], ['camera-latency', state.cameraLatency]]) {
     const element = document.getElementById(id); if (element) element.textContent = value;
   }
+  const voice = document.getElementById('voice-status'); if (voice) voice.textContent = state.voiceStatus;
+  const confirmation = document.getElementById('transcript-confirmation'); if (confirmation) confirmation.hidden = !state.pendingTranscript;
+  document.querySelectorAll('[data-action="inspect-camera"], [data-action="interrupt-call"]').forEach((button) => { button.disabled = !state.cameraCallActive; });
 }
 
 function prepareCookingCompanion() {
@@ -2051,6 +2178,7 @@ function prepareCookingCompanion() {
 
 async function startAiVideoCall() {
   if (!state.currentSessionId) return;
+  window.speechSynthesis?.getVoices?.();
   if (!navigator.mediaDevices?.getUserMedia) {
     state.cameraError = 'Camera access is unavailable here. You can still type questions below.'; updateCallUI(); return;
   }
@@ -2063,7 +2191,7 @@ async function startAiVideoCall() {
     if (turn !== cameraTurn) return;
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 24 } },
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      audio: false
     });
     if (turn !== cameraTurn) { stream.getTracks().forEach((track) => track.stop()); return; }
     stopCameraStream();
@@ -2071,7 +2199,9 @@ async function startAiVideoCall() {
     state.callStarting = false;
     state.cameraActive = true; state.cameraCallActive = true; state.cameraBusy = false;
     state.cameraTranscript = ''; state.cameraReply = ''; state.cameraStatus = 'Call ready';
+    state.pendingTranscript = ''; state.cameraFullView = state.cameraOpenFull;
     render();
+    scheduleKitchenDetection(1500);
     speakText(friendlyCallGreeting(), { onEnd: () => listenDuringCall() });
   } catch (error) {
     if (turn !== cameraTurn) return;
@@ -2084,6 +2214,7 @@ async function startAiVideoCall() {
 
 function cancelCallTurn() {
   state.callStarting = false;
+  state.pendingTranscript = '';
   cameraTurn++;
   cameraRequest?.abort(); cameraRequest = null;
   clearTimeout(cameraRestartTimer); clearTimeout(cameraSpeechTimer);
@@ -2095,6 +2226,7 @@ function cancelCallTurn() {
 function stopAiVideoCall() {
   state.cameraCallActive = false;
   cancelCallTurn();
+  stopKitchenDetection(); setCameraFullView(false);
   stopCameraStream(); state.cameraActive = false; state.cameraStatus = 'Call ended';
   render();
 }
@@ -2107,7 +2239,8 @@ function attachCameraStream() {
   video.srcObject = state.cameraStream;
 }
 function listenDuringCall() {
-  if (!state.cameraCallActive || state.cameraBusy || activeRecognition) return;
+  if (!state.cameraCallActive || state.cameraBusy || activeRecognition || state.pendingTranscript) return;
+  if (window.speechSynthesis?.speaking) { scheduleCallListen(350); return; }
   const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SpeechRecognition) {
     state.cameraStatus = 'Type a question below';
@@ -2117,8 +2250,8 @@ function listenDuringCall() {
   const recognition = new SpeechRecognition();
   activeRecognition = recognition;
   recognition.lang = speechLanguageFor(state.language);
-  recognition.continuous = false; recognition.interimResults = true; recognition.maxAlternatives = 1;
-  let transcript = '', errored = false, submitted = false;
+  recognition.continuous = false; recognition.interimResults = true; recognition.maxAlternatives = 3;
+  let transcript = '', finalTranscript = '', confidence = 1, allFinal = false, errored = false, submitted = false;
   const finish = () => {
     if (submitted || errored || activeRecognition !== recognition || !state.cameraCallActive) return;
     submitted = true;
@@ -2127,16 +2260,28 @@ function listenDuringCall() {
     clearTimeout(cameraSpeechTimer);
     try { recognition.stop(); } catch {}
     state.cameraListening = false;
-    if (text) processCameraMessage(text, 'user'); else scheduleCallListen(200);
+    if (text && (!allFinal || confidence < 0.6)) {
+      state.pendingTranscript = text;
+      state.voiceStatus = 'Please check what I heard before I answer.';
+      const input = document.getElementById('call-question'); if (input) input.value = text;
+      updateCallUI();
+    } else if (finalTranscript) { state.voiceStatus = ''; processCameraMessage(finalTranscript, 'user'); }
+    else scheduleCallListen(350);
   };
   recognition.onresult = (event) => {
     if (submitted || activeRecognition !== recognition || !state.cameraCallActive) return;
-    transcript = Array.from(event.results || []).map((result) => result?.[0]?.transcript || '').join(' ').trim();
+    const results = Array.from(event.results || []);
+    transcript = results.map((result) => result?.[0]?.transcript || '').join(' ').trim();
+    finalTranscript = results.filter((result) => result.isFinal).map((result) => result?.[0]?.transcript || '').join(' ').trim();
+    const scores = results.filter((result) => result.isFinal && result[0]?.confidence > 0).map((result) => result[0].confidence);
+    confidence = scores.length ? Math.min(...scores) : 1;
+    allFinal = Boolean(results.length) && results.every((result) => result.isFinal);
     state.cameraTranscript = transcript; updateCallUI();
     clearTimeout(cameraSpeechTimer);
-    if (Array.from(event.results || []).some((result) => result.isFinal)) finish();
+    if (allFinal) finish();
   };
-  recognition.onspeechend = () => { cameraSpeechTimer = setTimeout(finish, 250); };
+  // Ask the recognizer to finalize instead of submitting an interim guess.
+  recognition.onspeechend = () => { cameraSpeechTimer = setTimeout(() => { try { recognition.stop(); } catch {} }, 800); };
   recognition.onerror = (event) => {
     if (submitted || activeRecognition !== recognition) return;
     errored = true; activeRecognition = null; state.cameraListening = false;
@@ -2161,7 +2306,7 @@ function createCallSpeech(turn) {
   const sentences = createSentenceBuffer((sentence) => {
     if (cancelled || turn !== cameraTurn || !state.cameraCallActive || !window.speechSynthesis) return;
     const utterance = new SpeechSynthesisUtterance(sentence.replace(/[*#`]/g, ''));
-    utterance.lang = speechLanguageFor(state.language); utterance.rate = 1.05;
+    if (!configureSpeechVoice(utterance)) return;
     pending++;
     let finished = false;
     const end = () => { if (finished || cancelled) return; finished = true; pending--; complete(); };
@@ -2177,10 +2322,12 @@ async function processCameraMessage(message, mode = 'user') {
   if (!state.currentSessionId) return;
   // Spoken questions supersede pending work; ending the call invalidates all callbacks.
   cancelCallTurn();
+  stopKitchenDetection();
+  state.pendingTranscript = ''; state.voiceStatus = '';
   const turn = cameraTurn;
   const controller = new AbortController(); cameraRequest = controller;
   const visual = mode === 'inspect' || (state.cameraCallActive && needsVisualContext(message));
-  const imageData = visual ? captureCameraFrame(mode === 'inspect' ? 1280 : 960) : '';
+  const imageData = visual ? captureCameraFrame(1280) : '';
   if (visual && !imageData) { state.cameraError = 'The camera is not ready. Show the item clearly and try again.'; updateCallUI(); scheduleCallListen(300); return; }
   state.cameraBusy = true; state.cameraListening = false; state.cameraTranscript = message;
   state.cameraReply = ''; state.cameraError = ''; state.cameraLatency = '';
@@ -2198,7 +2345,7 @@ async function processCameraMessage(message, mode = 'user') {
       if (turn !== cameraTurn) return;
       if (!firstToken) { firstToken = true; state.cameraLatency = `First response in ${((performance.now() - started) / 1000).toFixed(1)} s ? ${imageData ? 'fresh camera frame' : 'recipe conversation'}`; }
       state.cameraReply += text; state.cameraStatus = 'Chef is responding...'; updateCallUI(); speech.push(text);
-    });
+    }, (vision) => { if (turn === cameraTurn) acceptKitchenDetections(vision, imageData); });
     if (turn !== cameraTurn) return;
     if (!state.cameraReply) {
       const text = result.aiReply || result.instruction || result.message || '';
@@ -2211,14 +2358,14 @@ async function processCameraMessage(message, mode = 'user') {
     await speech.finish();
     if (turn !== cameraTurn) return;
     state.cameraBusy = false; state.cameraStatus = state.cameraCallActive ? 'Ready for your next question' : 'Reply complete'; updateCallUI();
-    scheduleCallListen(120);
+    scheduleCallListen(350);
   } catch (error) {
     if (turn !== cameraTurn || controller.signal.aborted) return;
     window.speechSynthesis?.cancel();
     speech.cancel();
     state.cameraBusy = false; state.cameraError = error.message || 'Please try your question again.';
     state.cameraStatus = 'Ready to retry'; updateCallUI(); scheduleCallListen(400);
-  } finally { if (cameraRequest === controller) cameraRequest = null; if (cameraSpeechTask === speech) cameraSpeechTask = null; }
+  } finally { if (cameraRequest === controller) cameraRequest = null; if (cameraSpeechTask === speech) cameraSpeechTask = null; if (turn === cameraTurn) scheduleKitchenDetection(); }
 }
 function scheduleCallListen(delay = 150) {
   clearTimeout(cameraRestartTimer);
@@ -2233,7 +2380,18 @@ function stopActiveRecognition() {
 function smartDietForRequest() { return state.diet; }
 
 function friendlyCallGreeting() {
-  return { en: "I'm here. What are you working on? You can ask a question or tap Inspect camera to show me an ingredient.", hi: 'मैं तैयार हूँ। आप क्या बना रहे हैं? कोई सवाल पूछिए या कैमरे में सामग्री दिखाइए।', mr: 'मी तयार आहे. तुम्ही काय करत आहात? प्रश्न विचारा किंवा कॅमेऱ्यात साहित्य दाखवा.' }[state.language] || "I'm here. Ask me a cooking question, or show me an ingredient.";
+  return {
+    en: "I'm here with you. What are you cooking? Ask me a question, or tap Inspect camera and show me one ingredient.",
+    hi: 'मैं आपके साथ हूँ। आप क्या बना रहे हैं? सवाल पूछिए या कैमरे में एक सामग्री दिखाइए।',
+    mr: 'मी तुमच्यासोबत आहे. तुम्ही काय बनवत आहात? प्रश्न विचारा किंवा कॅमेऱ्यात एक साहित्य दाखवा.',
+    ta: 'நான் உதவத் தயாராக இருக்கிறேன். நீங்கள் என்ன சமைக்கிறீர்கள்? கேள்வி கேளுங்கள் அல்லது ஒரு பொருளைக் கேமராவில் காட்டுங்கள்.',
+    te: 'నేను మీకు సహాయం చేయడానికి సిద్ధంగా ఉన్నాను. మీరు ఏమి వండుతున్నారు? ప్రశ్న అడగండి లేదా ఒక పదార్థాన్ని కెమెరాకు చూపించండి.',
+    bn: 'আমি আপনার পাশে আছি। আপনি কী রান্না করছেন? প্রশ্ন করুন অথবা ক্যামেরায় একটি উপকরণ দেখান।',
+    gu: 'હું તમારી સાથે છું. તમે શું બનાવી રહ્યા છો? પ્રશ્ન પૂછો અથવા કેમેરામાં એક સામગ્રી બતાવો.',
+    kn: 'ನಾನು ನಿಮಗೆ ಸಹಾಯ ಮಾಡಲು ಸಿದ್ಧವಾಗಿದ್ದೇನೆ. ನೀವು ಏನು ಅಡುಗೆ ಮಾಡುತ್ತಿದ್ದೀರಿ? ಪ್ರಶ್ನೆ ಕೇಳಿ ಅಥವಾ ಒಂದು ಪದಾರ್ಥವನ್ನು ಕ್ಯಾಮೆರಾಗೆ ತೋರಿಸಿ.',
+    ml: 'ഞാൻ സഹായിക്കാൻ തയ്യാറാണ്. നിങ്ങൾ എന്താണ് പാചകം ചെയ്യുന്നത്? ചോദ്യം ചോദിക്കൂ അല്ലെങ്കിൽ ഒരു ചേരുവ ക്യാമറയിൽ കാണിക്കൂ.',
+    pa: 'ਮੈਂ ਤੁਹਾਡੇ ਨਾਲ ਹਾਂ। ਤੁਸੀਂ ਕੀ ਬਣਾ ਰਹੇ ਹੋ? ਸਵਾਲ ਪੁੱਛੋ ਜਾਂ ਕੈਮਰੇ ਵਿੱਚ ਇੱਕ ਸਮੱਗਰੀ ਦਿਖਾਓ।'
+  }[state.language] || "I'm here. Ask me a cooking question, or show me an ingredient.";
 }
 function captureCameraFrame(maxWidth = 960) {
   const video = document.getElementById('camera-preview');
@@ -2261,21 +2419,32 @@ function speechLanguageFor(language) {
 }
 
 function speakText(text, options = {}) {
+  if (!window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') { options.onEnd?.(); return; }
   speechSynthesis.cancel();
   const utterance =
     new SpeechSynthesisUtterance(
       text
     );
 
-  utterance.lang = speechLanguageFor(state.language);
-  utterance.rate = 0.98;
-  utterance.pitch = 1.04;
+  if (!configureSpeechVoice(utterance)) { options.onEnd?.(); updateCallUI(); return; }
   utterance.onend = () => options.onEnd?.();
   utterance.onerror = () => options.onEnd?.();
 
   speechSynthesis.speak(
     utterance
   );
+}
+
+function configureSpeechVoice(utterance) {
+  const language = speechLanguageFor(state.language);
+  const voices = window.speechSynthesis?.getVoices?.() || [];
+  const matching = voices.filter((voice) => voice.lang?.toLowerCase().split('-')[0] === language.toLowerCase().split('-')[0]);
+  const selected = matching.find((voice) => voice.lang.toLowerCase() === language.toLowerCase() && voice.localService)
+    || matching.find((voice) => voice.lang.toLowerCase() === language.toLowerCase()) || matching.find((voice) => voice.localService) || matching[0];
+  if (voices.length && !selected) { state.voiceStatus = 'No installed voice matches this language. Replies remain visible; install a matching system voice to hear them.'; updateCallUI(); return false; }
+  if (selected) utterance.voice = selected;
+  utterance.lang = language; utterance.rate = 0.98; utterance.pitch = 1;
+  return true;
 }
 
 function formatCount(value) {

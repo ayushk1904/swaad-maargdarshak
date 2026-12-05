@@ -11,6 +11,8 @@ import {
 import { routeCommunity } from "./routes/community.js";
 import { getOllamaConfig, getOllamaHealth, warmOllama } from './ai/services/ollamaService.js';
 import { generateChefRecipe } from './ai/services/recipeService.js';
+import { kitchenVision, validateCameraFrame } from './ai/services/kitchenVisionService.js';
+import { getSession } from './ai/services/sessionManager.js';
 
 loadEnv();
 
@@ -45,7 +47,8 @@ export const server = createServer(async (req, res) => {
         ollama: { ...await getOllamaHealth(), model, visionModel },
         youtubeConfigured: Boolean(process.env.YOUTUBE_API_KEY),
         mongoConfigured: Boolean(process.env.MONGODB_URI),
-        authStorage: authStoreMode
+        authStorage: authStoreMode,
+        kitchenVision: kitchenVision.status()
       });
       return;
     }
@@ -83,7 +86,18 @@ export const server = createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/cooking/prepare') {
       const controller = new AbortController();
       res.on('close', () => { if (!res.writableEnded) controller.abort(); });
-      sendJson(res, await warmOllama({ signal: controller.signal }));
+      kitchenVision.start().catch(() => {});
+      sendJson(res, { ...await warmOllama({ signal: controller.signal }), kitchenVision: kitchenVision.status() });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/cooking/detect') {
+      const body = await readJson(req);
+      if (!getSession(body.sessionId)) throw httpError(404, 'Cooking session expired. Generate a recipe first.');
+      validateCameraFrame(body.imageData);
+      const controller = new AbortController();
+      res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+      sendJson(res, await kitchenVision.detect(body.imageData, { signal: controller.signal }));
       return;
     }
 
@@ -97,13 +111,15 @@ export const server = createServer(async (req, res) => {
       const body = await readJson(req);
       const controller = new AbortController();
       res.on('close', () => { if (!res.writableEnded) controller.abort(); });
-      const context = { imageData: body.imageData, language: body.language, mode: body.mode, signal: controller.signal };
+      if (body.imageData) validateCameraFrame(body.imageData);
+      const context = { imageData: body.imageData, language: body.language, mode: body.mode, signal: controller.signal, useKitchenVision: true };
       if (body.stream) {
         res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' });
         res.flushHeaders();
         const write = (record) => { if (!res.destroyed) res.write(`${JSON.stringify(record)}\n`); };
         try {
-          const result = await handleCookingMessage(body.sessionId, body.message, { ...context, onChunk: async (text) => write({ type: 'delta', text }) });
+          const result = await handleCookingMessage(body.sessionId, body.message, { ...context,
+            onChunk: async (text) => write({ type: 'delta', text }), onVision: async (vision) => write({ type: 'vision', vision }) });
           if (!controller.signal.aborted) write({ type: 'done', ...result });
         } catch (error) {
           if (!controller.signal.aborted) write({ type: 'error', message: publicHttpError(error).message });
@@ -144,6 +160,8 @@ export const server = createServer(async (req, res) => {
 server.listen(port, () => {
   console.log(`Swaad Margdarshak running on http://127.0.0.1:${server.address().port}`);
 });
+server.on('close', () => kitchenVision.stop());
+process.once('exit', () => kitchenVision.stop());
 
 function loadEnv() {
   const envPath = path.resolve(process.cwd(), '.env');

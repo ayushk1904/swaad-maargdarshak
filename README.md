@@ -22,6 +22,8 @@ flowchart TD
     Recipe --> Ollama[Local Ollama: port 11434]
     App --> Cooking[Cooking agent and in-memory sessions]
     Cooking --> Ollama
+    Cooking -->|Same browser frame| Detector[Persistent Python OWLv2 detector]
+    Detector -->|Candidate labels and boxes| Cooking
     App --> Community[Community controllers and services]
     Community --> Mongo
     GitHub[GitHub source repository] -. checkout .-> App
@@ -35,6 +37,7 @@ GitHub stores the source. The application runs on the host computer; Cloudflare 
 | Backend | Node built-in `node:http`; native `fetch`; no Express or frontend build step |
 | Recipe AI | Ollama `qwen2.5:7b`; JSON schema, normalization, validation, one repair attempt |
 | Cooking AI | Ollama `qwen3.5:4b` for text and images; bounded conversation history |
+| Object detection | Python OWLv2 ensemble through a persistent JSON-lines worker; candidate boxes cross-checked by the image assistant |
 | Camera and voice | Browser `getUserMedia`, sampled JPEG frames, speech recognition where supported and speech synthesis |
 | Persistence | Local JSON accounts by default; MongoDB driver for optional Mongo accounts and community |
 | Sharing | Dedicated Cloudflare Quick Tunnel to Swaad's Node server; Manzil keeps its ngrok endpoint |
@@ -62,6 +65,7 @@ server/
     services/recipeNormalization.js Presentation normalization
     services/recipeReferences.js    Optional YouTube description evidence
     services/sessionManager.js     Active in-memory sessions and history
+    services/kitchenVisionService.js Python worker lifecycle, deadlines and frame validation
   community/
     controller.js                  HTTP input/output adapters
     service.js                     Profiles, feeds, posts and interactions
@@ -70,6 +74,8 @@ server/
     models.js                      Collections and indexes
     mediaStorage.js                External URL / inline data URL adapter
 tests/                             UI, API, recipe, streaming and exposure checks
+kitchen_vision.py                  OWLv2 CLI and browser-frame worker
+requirements.txt                   Python vision dependencies
 .env.example                       Safe configuration template
 .env                               Private local configuration; Git ignored
 .data/                             Private local accounts; Git ignored
@@ -130,6 +136,28 @@ The server reads `.env` from the working directory; existing process environment
 
 Model names must match `ollama list`. Camera requests require a vision-capable model. Cold starts and available RAM/VRAM determine latency. Increase `OLLAMA_RECIPE_TIMEOUT_MS` if cold recipe inference exceeds its budget, then restart Node.
 
+### Install kitchen vision
+
+Use Python 3.10 or newer with compatible PyTorch wheels (this host uses Python 3.14). Create an isolated environment and install both the supplied packages and OWLv2's image-processing dependencies:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Node automatically selects `.venv/Scripts/python.exe` on Windows or `.venv/bin/python` on other systems. `KITCHEN_VISION_PYTHON` can override it. The first preparation of a cooking call loads `google/owlv2-base-patch16-ensemble` and downloads its weights into `.runtime/models`; subsequent frames reuse one worker and one loaded model. `.venv`, model files, camera snapshots and runtime data are excluded from Git. Browser frames are handled in memory, not saved to disk by the worker. Diagnostic sample images used during development stay under the ignored `.runtime` directory.
+
+| Vision setting | Default / meaning |
+| --- | --- |
+| `KITCHEN_VISION_ENABLED` | `true`; set `false` to use only Ollama image guidance |
+| `KITCHEN_VISION_MODEL` | `google/owlv2-base-patch16-ensemble` |
+| `KITCHEN_VISION_DEVICE` | `auto`; CUDA if available, otherwise CPU; `cpu` or `cuda` can be selected explicitly |
+| `KITCHEN_VISION_THRESHOLD` | `0.25`; minimum candidate score, not an accuracy percentage |
+| `KITCHEN_VISION_TIMEOUT_MS` | `90000`; per-frame deadline |
+| `KITCHEN_VISION_PYTHON` | Optional absolute Python executable path |
+
+The worker opens no host webcam: it analyzes the remote caller's JPEG/PNG frames. It rejects oversized/invalid images, bounds resolution, suppresses overlapping boxes and reports competing labels. One frame is processed at a time; additional requests receive a busy response instead of building a stale queue. Cancelled callers discard the result while the worker finishes or hits its deadline. A failed/missing detector is reported separately; Ollama can still inspect the current image. Worker diagnostics go to the ignored `.runtime/kitchen-vision.log`. `truststore` uses the OS certificate store for model downloads with TLS verification enabled.
+
 For community use, configure MongoDB and preferably `AUTH_STORAGE=mongo` so accounts and community share the `users` collection. If Mongo authentication cannot connect, the server falls back to file accounts. This can make the community Mongo user directory inconsistent with local accounts; verify database connectivity when enabling it.
 
 ## Technical process
@@ -158,12 +186,20 @@ The app uses descriptions, not watched videos or transcripts. Supported recipe l
 
 1. `/api/cooking/start` snapshots the recipe and creates a random session ID. In-memory sessions expire after two hours of inactivity, are capped at 100 and retain eight conversation turns. Restarting Node clears sessions and recipe caches.
 2. Next, previous, repeat and status commands run immediately without model inference. Other questions use the current step and bounded history.
-3. `/api/cooking/prepare` prewarms the call model. General questions use text; visual questions and **Inspect camera** attach a fresh sampled JPEG frame, up to 1280 pixels across.
-4. The backend sends base64 image content to a vision-capable Ollama model. This is sampled-frame analysis, not continuous video understanding.
-5. With `stream: true`, `/api/cooking/message` sends newline-delimited JSON records: `delta`, `done` or `error`. The browser reconstructs fragmented UTF-8, displays replies immediately and speaks complete sentences as they arrive.
+3. `/api/cooking/prepare` prewarms the call model and starts loading OWLv2 without blocking call setup on the detector. General questions use text; visual questions and **Inspect camera** attach a fresh JPEG frame, up to 1280 pixels across.
+4. OWLv2 proposes visible kitchen objects and bounding boxes. The same frame and those candidates go to the vision-capable Ollama assistant, which is instructed to cross-check candidates and clarify lookalikes. Automatic detection scans serial snapshots about eight seconds after the previous scan completes, while conversation is idle. It can be turned off. Boxes appear on the exact analyzed snapshot, not on a moving video that could make them misleading.
+5. With `stream: true`, `/api/cooking/message` sends NDJSON records: optional `vision` metadata, `delta`, `done` or `error`. The browser reconstructs fragmented UTF-8, displays replies immediately and speaks complete sentences as they arrive.
 6. New questions cancel stale inference; spoken questions take priority over passive checks. Typed questions work without microphone/camera permissions.
 
 Camera and microphone access require HTTPS or localhost and browser permission. Speech recognition support varies and may use the browser vendor's service. AI inference runs on the host; camera frames travel through the public tunnel to that host. Appearance alone cannot establish allergens, hidden contents, exact temperatures or safe doneness.
+
+Voice input waits for final recognition results. Interim-only or low-confidence results go into the editable question field for confirmation before an answer or step command is sent. The recognizer uses the selected language and pauses while the assistant speaks. Voice output chooses an installed voice matching that language, uses a measured speaking rate and resumes listening after speech finishes. If no matching installed voice exists, the app explains this and keeps text replies available. Natural conversational prompts preserve recipe quantities and ask a short clarification instead of inventing missing details. Browser speech recognition and installed system voices still determine transcription and pronunciation quality.
+
+Select **Open full camera view when the call starts** before starting a call, or use **Full camera view** at any time. The expanded view fills the browser viewport while retaining call controls and questions. **Exit full camera view** or **Escape** restores the page; focus stays inside the expanded panel while it is open. The preview uses `object-fit: contain` so the camera field is not cropped.
+
+OWLv2 scores are not calibrated correctness probabilities. No measured ingredient-accuracy percentage is claimed: clutter, poor light, small/occluded foods, similar herbs, paneer/tofu and unreadable packets remain difficult. The sample kitchen run verifies model execution and coordinate handling, not universal detection accuracy. For reliable results, show one item close-up, inspect competing candidates and confirm uncertain identities verbally.
+
+On this host, the real CPU kitchen-sample checks took approximately 23–24 seconds per detection; the complete visual question including the AI reply took about 43 seconds. These are individual development observations, not a throughput or accuracy benchmark. Faster supported GPU hardware can reduce latency. This implementation does not promise continuous real-time recognition or human-call response times.
 
 ### Community and persistence
 
@@ -185,6 +221,7 @@ JSON request bodies are used throughout. Protected endpoints require a bearer to
 | GET | `/api/auth/me` | Current user; authenticated |
 | POST | `/api/recipe` | `{ dish, ingredients, language, servings, diet, skill }` |
 | POST | `/api/cooking/prepare` | Warm the call model |
+| POST | `/api/cooking/detect` | `{ sessionId, imageData }`; OWLv2 candidates for a current cooking session |
 | POST | `/api/cooking/start` | `{ recipe }` |
 | POST | `/api/cooking/message` | `{ sessionId, message, imageData?, language?, mode?, stream? }` |
 | GET | `/api/community/feed`, `/api/community/discover`, `/api/community/reels`, `/api/community/search` | Community browsing; authenticated |
@@ -278,6 +315,12 @@ npm test
 
 The smoke harness checks UI behavior. Test files run in isolated processes so mocked providers, model caches and environment changes do not leak between files. Checks cover recipe validation/normalization, mocked Ollama API integration, vision capabilities, cancellation, streaming, speech buffering and private-file exposure. They require no downloaded models or API keys and do not certify live model quality or MongoDB connectivity.
 
+Additional checks cover worker reuse, frame validation, concurrency, cancellation, deadlines, candidate grounding, final/uncertain speech handling, language voice selection and full-camera view state. Python frame-decoding and inventory checks run with:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
+```
+
 | Symptom | Resolution |
 | --- | --- |
 | `EADDRINUSE` | Stop the old Swaad server, or change its `PORT` and Cloudflare upstream together |
@@ -302,3 +345,6 @@ The smoke harness checks UI behavior. Test files run in isolated processes so mo
 - [ngrok setup](https://ngrok.com/docs/start), [agent CLI](https://ngrok.com/docs/gateway/agent/cli)
 - [ngrok domain restrictions](https://ngrok.com/docs/gateway/domains)
 - [Cloudflare Quick Tunnels and limitations](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)
+- [OWLv2 model and postprocessing](https://huggingface.co/docs/transformers/v4.57.3/model_doc/owlv2)
+- [Speech recognition final results](https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognitionResult/isFinal)
+- [Secure OS certificate stores with truststore](https://truststore.readthedocs.io/en/latest/)

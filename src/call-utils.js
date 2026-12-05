@@ -19,7 +19,7 @@ export function createSentenceBuffer(onSentence) {
   };
 }
 
-export async function readCallStream(response, onDelta) {
+export async function readCallStream(response, onDelta, onVision = () => {}) {
   if (!response.body) throw new Error('The response stream is unavailable. Please try again.');
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -29,6 +29,7 @@ export async function readCallStream(response, onDelta) {
     const event = JSON.parse(line);
     if (event.type === 'error') throw new Error(event.message || 'The cooking guide could not respond.');
     if (event.type === 'delta' && event.text) onDelta(event.text);
+    if (event.type === 'vision') onVision(event.vision);
     if (event.type === 'done') result = event;
   };
   try {

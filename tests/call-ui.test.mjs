@@ -37,6 +37,7 @@ function createUI(fetchImpl, mediaImpl = async () => ({ getTracks: () => [] })) 
   const timers = new Map();
   let nextTimer = 0;
   const root = { innerHTML: '' };
+  const elements = new Map();
   const spoken = [];
   const speech = {
     cancelled: 0,
@@ -61,7 +62,7 @@ function createUI(fetchImpl, mediaImpl = async () => ({ getTracks: () => [] })) 
       addEventListener() {}, matchMedia: () => ({ matches: false }), speechSynthesis: speech
     },
     document: {
-      getElementById: (id) => id === 'root' ? root : null,
+      getElementById: (id) => id === 'root' ? root : elements.get(id) || null,
       querySelector: () => null, querySelectorAll: () => []
     },
     navigator: { mediaDevices: { getUserMedia: mediaImpl } }
@@ -74,7 +75,7 @@ function createUI(fetchImpl, mediaImpl = async () => ({ getTracks: () => [] })) 
     state.recipe = { title: 'Test curry', steps: ['Stir gently.', 'Simmer the curry.'] };
   `, context);
   return {
-    spoken, speech, timers,
+    spoken, speech, timers, context, elements,
     run: (code) => vm.runInContext(code, context),
     state: () => vm.runInContext('state', context)
   };
@@ -105,6 +106,77 @@ test('a complete streamed sentence starts speech before the full reply arrives',
   await task;
   assert.equal(ui.state().cameraBusy, false);
   assert.equal(ui.state().cameraReply, 'Lower the heat. Stir gently.');
+});
+
+test('interim and low-confidence speech require confirmation before executing step commands', async () => {
+  let recognition;
+  const ui = createUI(() => assert.fail('Uncertain speech must not reach the API.'));
+  ui.context.window.SpeechRecognition = class {
+    constructor() { recognition = this; }
+    start() {} stop() {} abort() {}
+  };
+  const input = { value: '' }; ui.elements.set('call-question', input);
+  ui.run('listenDuringCall()');
+  assert.equal(recognition.maxAlternatives, 3);
+  const interim = [{ transcript: 'next', confidence: 0.99 }]; interim.isFinal = false;
+  recognition.onresult({ results: [interim] });
+  assert.equal(ui.state().pendingTranscript, '');
+  recognition.onend();
+  assert.equal(ui.state().pendingTranscript, 'next');
+  assert.equal(input.value, 'next');
+  ui.run("state.pendingTranscript = ''; listenDuringCall()");
+  const uncertain = [{ transcript: 'next step', confidence: 0.4 }]; uncertain.isFinal = true;
+  recognition.onresult({ results: [uncertain] });
+  assert.equal(ui.state().pendingTranscript, 'next step');
+});
+
+test('final speech is sent once and voice output selects a matching language voice', async () => {
+  let recognition, requests = 0;
+  const ui = createUI(async (_url, options) => {
+    requests++; assert.equal(JSON.parse(options.body).message, 'next step');
+    return new Response('{"type":"done","currentStep":1,"aiReply":""}\n', { headers: { 'Content-Type': 'application/x-ndjson' } });
+  });
+  ui.context.window.SpeechRecognition = class { constructor() { recognition = this; } start() {} stop() {} abort() {} };
+  ui.run('listenDuringCall()');
+  const final = [{ transcript: 'next step', confidence: 0.92 }]; final.isFinal = true;
+  recognition.onresult({ results: [final] }); recognition.onend();
+  await until(() => requests === 1 && !ui.state().cameraBusy, 'Final recognition was not processed once.');
+  assert.equal(requests, 1);
+  ui.speech.getVoices = () => [{ lang: 'en-US', name: 'English' }, { lang: 'hi-IN', name: 'Hindi', localService: true }];
+  ui.run("state.language = 'hi'; const spoken = new SpeechSynthesisUtterance('नमस्ते'); configureSpeechVoice(spoken); globalThis.selectedVoice = spoken.voice.name;");
+  assert.equal(ui.context.selectedVoice, 'Hindi');
+});
+
+test('full camera view changes layout without recreating the camera stream and exits cleanly', () => {
+  const ui = createUI(() => assert.fail('Layout changes require no network.'));
+  const classes = new Set(); const attributes = new Map();
+  const panel = { classList: { toggle(name, on) { on ? classes.add(name) : classes.delete(name); } }, setAttribute(name, value) { attributes.set(name, value); }, removeAttribute(name) { attributes.delete(name); } };
+  ui.elements.set('camera-call', panel);
+  const stream = { getTracks: () => [] }; ui.state().cameraStream = stream;
+  ui.run('setCameraFullView(true)');
+  assert.ok(classes.has('camera-full-view'));
+  assert.equal(attributes.get('aria-modal'), 'true');
+  assert.equal(ui.state().cameraStream, stream);
+  ui.run('setCameraFullView(false)');
+  assert.equal(classes.has('camera-full-view'), false);
+  assert.equal(attributes.has('aria-modal'), false);
+});
+
+test('full-view preference applies when a video call starts and ending releases the camera', async () => {
+  let stopped = false;
+  const stream = { getTracks: () => [{ stop() { stopped = true; } }] };
+  const ui = createUI(async () => Response.json({ ready: true }), async (constraints) => {
+    assert.equal(constraints.audio, false); return stream;
+  });
+  ui.run('state.cameraCallActive = false; state.cameraOpenFull = true');
+  await ui.run('startAiVideoCall()');
+  assert.equal(ui.state().cameraCallActive, true);
+  assert.equal(ui.state().cameraFullView, true);
+  assert.equal(ui.state().cameraStream, stream);
+  assert.ok(ui.spoken.length > 0);
+  ui.run('stopAiVideoCall()');
+  assert.equal(stopped, true);
+  assert.equal(ui.state().cameraFullView, false);
 });
 
 test('cancelling settles pending speech even when speechSynthesis.cancel emits no end event', { timeout: 2000 }, async () => {
