@@ -27,6 +27,30 @@ test('chef generation uses a schema, modest temperature and honest grounding', a
   assert.deepEqual(result.recipe.autoAddedStaples, ['Oil', 'Water']);
 });
 
+test('localized recipes validate an English plan before translating display text', async () => {
+  let plans = 0, translations = 0;
+  const result = await generateChefRecipe({ ...payload, language: 'mr' }, {
+    cache: false, references: [], chat: async (messages) => {
+      plans++; assert.match(messages[1].content, /Output language: English/); return JSON.stringify(goodRecipe());
+    }, translate: async (english, language) => {
+      translations++; assert.equal(language, 'mr'); assert.equal(english.canonicalDish, 'Paneer Curry');
+      return { ...english, title: 'पनीर करी', language };
+    }
+  });
+  assert.equal(plans, 1); assert.equal(translations, 1);
+  assert.equal(result.recipe.title, 'पनीर करी'); assert.equal(result.cached, false);
+});
+
+test('different regional-language requests share a validated English plan', async () => {
+  let plans = 0;
+  const options = { cache: true, references: [], chat: async () => {
+    plans++; await new Promise((resolve) => setImmediate(resolve)); return JSON.stringify(goodRecipe());
+  }, translate: async (english, language) => ({ ...english, language }) };
+  const results = await Promise.all(['mr', 'hi'].map((language) => generateChefRecipe({ ...payload, language }, options)));
+  assert.equal(plans, 1);
+  assert.deepEqual(results.map((result) => result.recipe.language), ['mr', 'hi']);
+});
+
 test('a named dish cannot be replaced or retain a fake identity with missing primary ingredients', () => {
   const recipe = goodRecipe();
   recipe.canonicalDish = recipe.title = 'Mixed Vegetable Curry';

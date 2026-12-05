@@ -18,6 +18,8 @@ flowchart TD
     Auth --> File[Private .data/auth-users.json]
     Auth -->|AUTH_STORAGE=mongo| Mongo[(MongoDB)]
     App --> Recipe[Recipe service and validation]
+    App --> Jobs[Short recipe job requests and status polling]
+    Jobs --> Recipe
     Recipe -->|Optional descriptions| YouTube[YouTube Data API v3]
     Recipe --> Ollama[Local Ollama: port 11434]
     App --> Cooking[Cooking agent and in-memory sessions]
@@ -36,6 +38,7 @@ GitHub stores the source. The application runs on the host computer; Cloudflare 
 | Frontend | Buildless HTML, CSS and native JavaScript ES modules; responsive UI and client state |
 | Backend | Node built-in `node:http`; native `fetch`; no Express or frontend build step |
 | Recipe AI | Ollama `qwen2.5:7b`; JSON schema, normalization, validation, one repair attempt |
+| Regional recipes | Validate an English plan, then translate display text with `gemma3:4b`; preserve canonical names, quantities, numeric timings and step counts |
 | Cooking AI | Ollama `qwen3.5:4b` for text and images; bounded conversation history |
 | Object detection | Python OWLv2 ensemble through a persistent JSON-lines worker; candidate boxes cross-checked by the image assistant |
 | Camera and voice | Browser `getUserMedia`, sampled JPEG frames, speech recognition where supported and speech synthesis |
@@ -51,6 +54,7 @@ src/
   main.js                          UI, auth, recipes, community, camera and calls
   styles.css                       Responsive styling
   call-utils.js                    Streaming parser, speech buffer, visual intent
+  recipe-client.js                 Short job requests, retry, cancellation and gateway errors
   assets/                          Browser images
 server/
   index.js                         HTTP server, environment loader, auth and static files
@@ -62,6 +66,8 @@ server/
     models/                        Model definitions; active sessions use sessionManager
     services/ollamaService.js       Ollama transport, health, capabilities and warmup
     services/recipeService.js       Recipe generation, checks, repair and cache
+    services/recipeJobs.js          Bounded recipe jobs independent of HTTP connections
+    services/recipeLocalization.js  Constrained display translation and numeric checks
     services/recipeNormalization.js Presentation normalization
     services/recipeReferences.js    Optional YouTube description evidence
     services/sessionManager.js     Active in-memory sessions and history
@@ -93,6 +99,7 @@ npm ci
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ollama pull qwen2.5:7b
 ollama pull qwen3.5:4b
+ollama pull gemma3:4b
 ```
 
 Before public use, set a unique `AUTH_SECRET` in `.env`. Generate a value with:
@@ -118,10 +125,11 @@ The server reads `.env` from the working directory; existing process environment
 | `PORT` | `8787`; Node HTTP port |
 | `OLLAMA_BASE_URL` | `http://127.0.0.1:11434`; backend-to-Ollama address |
 | `OLLAMA_MODEL` | `qwen2.5:7b`; recipe model |
+| `OLLAMA_TRANSLATION_MODEL` | `gemma3:4b` in `.env.example`; translates validated English recipes for regional languages; `none` disables this stage |
 | `OLLAMA_VISION_MODEL` | `qwen3.5:4b`; vision model |
 | `OLLAMA_CALL_MODEL` | Falls back to vision model; conversation and camera model |
 | `OLLAMA_TIMEOUT_MS` | `300000`; general Ollama deadline |
-| `OLLAMA_RECIPE_TIMEOUT_MS` | `45000`; total recipe budget, including reference lookup and repair |
+| `OLLAMA_RECIPE_TIMEOUT_MS` | `90000`; total recipe budget, including reference lookup and repair |
 | `OLLAMA_CONTEXT_LENGTH` | `8192`; general default; recipes explicitly request 4096 |
 | `OLLAMA_CALL_CONTEXT_LENGTH` | `4096`; cooking context |
 | `OLLAMA_KEEP_ALIVE` | `20m`; keep models resident |
@@ -154,6 +162,7 @@ Node automatically selects `.venv/Scripts/python.exe` on Windows or `.venv/bin/p
 | `KITCHEN_VISION_DEVICE` | `auto`; CUDA if available, otherwise CPU; `cpu` or `cuda` can be selected explicitly |
 | `KITCHEN_VISION_THRESHOLD` | `0.25`; minimum candidate score, not an accuracy percentage |
 | `KITCHEN_VISION_TIMEOUT_MS` | `90000`; per-frame deadline |
+| `KITCHEN_VISION_REPLY_BUDGET_MS` | `1200`; maximum detector wait before the image assistant starts its reply |
 | `KITCHEN_VISION_PYTHON` | Optional absolute Python executable path |
 
 The worker opens no host webcam: it analyzes the remote caller's JPEG/PNG frames. It rejects oversized/invalid images, bounds resolution, suppresses overlapping boxes and reports competing labels. One frame is processed at a time; additional requests receive a busy response instead of building a stale queue. Cancelled callers discard the result while the worker finishes or hits its deadline. A failed/missing detector is reported separately; Ollama can still inspect the current image. Worker diagnostics go to the ignored `.runtime/kitchen-vision.log`. `truststore` uses the OS certificate store for model downloads with TLS verification enabled.
@@ -173,12 +182,18 @@ Local file writes are serialized within one process. The UI requires login befor
 
 ### Recipes
 
-1. `/api/recipe` receives dish, ingredients, language, servings, diet and skill. Request checks allow up to 40 ingredients, a dish name up to 180 characters, and servings clamped to 1–12. Explicit dietary conflicts are rejected.
+1. The browser posts dish, ingredients, language, servings, diet and skill to `/api/recipe/jobs`, which returns a job ID with HTTP 202 immediately. It polls that job with short requests until a result is ready. Request checks allow up to 40 ingredients, a dish name up to 180 characters, and servings clamped to 1–12. Explicit dietary conflicts are rejected.
 2. With a YouTube key, relevant public video descriptions are retrieved within a 1.5-second lookup budget and cached for one hour. Only substantive ingredient/method excerpts count as evidence; titles alone do not.
-3. Ollama receives a chef prompt and JSON schema, with a 4096-token context and 1800-token output budget.
+3. Ollama receives a chef prompt and compact JSON schema, with a 4096-token context and 1800-token output budget. Cosmetic presentation fields are filled locally instead of spending model output tokens on them. Prompts request concise steps while retaining preparation, quantities, heat, timing and observable cues.
 4. Presentation normalization and validation check dish identity, requested protein, diet, servings, measured ingredients and method structure. One repair is attempted within the same deadline. Persistent failures return an error instead of a demo recipe.
 5. The browser receives recipe, tutorials, used references, warnings and grounding information. Added staples and assumptions are displayed before cooking. Without useful evidence, the recipe states that it uses culinary knowledge.
 6. Successful recipes are cached for 15 minutes with up to 64 entries. Equivalent in-flight requests are shared; work is cancelled when no subscribers remain.
+
+When a translation model is configured, non-English requests first reuse or generate a validated English plan. A constrained translation changes only title, display ingredient names, method and notes. Canonical identities, servings, ingredient quantities and total cooking time remain fixed. Array lengths and numeric quantities/times in translated instructions are checked, including regional digit forms; untranslated English output is rejected. A numeric mismatch permits one small repair of only the affected translated fields, without replanning the recipe. English plans are cached/shared across language variants, and localized results have their own cache. Failed localization returns a clear language-specific error instead of silently changing the requested language or replacing the dish. This avoids repeatedly planning and repairing the whole recipe in a regional language.
+
+Recipe jobs survive individual polling connections, so an intermittent mobile gateway timeout does not discard the result or start duplicate inference. Polls retry transient gateway/network failures three times; user cancellation sends DELETE and aborts the job's generation subscription. Up to two jobs can run, with at most 64 retained entries; completed jobs expire after ten minutes. Poll responses are never cached. The legacy synchronous `/api/recipe` route remains available, but the browser uses jobs to avoid holding one HTTP response open for the model's entire generation. Non-JSON gateway errors show an actionable connection message instead of “invalid response.”
+
+In the final public-link Marathi check on this host, job acknowledgement took 0.08 seconds, fresh generation plus translation completed in about 41 seconds, and the cached repeat completed in 1.1 seconds. A local run of the same pipeline completed in about 34 seconds. These are individual measurements; fresh-generation speed varies with recipe complexity, model loading and concurrent use. JavaScript assets require revalidation, and the mobile entry script has a new version URL so a page refresh loads the updated request flow.
 
 The app uses descriptions, not watched videos or transcripts. Supported recipe languages are English, Hindi, Marathi, Tamil, Telugu, Bengali, Gujarati, Kannada, Malayalam and Punjabi.
 
@@ -187,7 +202,7 @@ The app uses descriptions, not watched videos or transcripts. Supported recipe l
 1. `/api/cooking/start` snapshots the recipe and creates a random session ID. In-memory sessions expire after two hours of inactivity, are capped at 100 and retain eight conversation turns. Restarting Node clears sessions and recipe caches.
 2. Next, previous, repeat and status commands run immediately without model inference. Other questions use the current step and bounded history.
 3. `/api/cooking/prepare` prewarms the call model and starts loading OWLv2 without blocking call setup on the detector. General questions use text; visual questions and **Inspect camera** attach a fresh JPEG frame, up to 1280 pixels across.
-4. OWLv2 proposes visible kitchen objects and bounding boxes. The same frame and those candidates go to the vision-capable Ollama assistant, which is instructed to cross-check candidates and clarify lookalikes. Automatic detection scans serial snapshots about eight seconds after the previous scan completes, while conversation is idle. It can be turned off. Boxes appear on the exact analyzed snapshot, not on a moving video that could make them misleading.
+4. OWLv2 proposes visible kitchen objects and bounding boxes. For spoken questions, it has a 1.2-second evidence budget: candidates ready within that budget go to Ollama alongside the same image for cross-checking. If CPU detection is still processing, the assistant proceeds from the fresh image. A separate browser snapshot request stays subscribed to that exact frame and can display detailed boxes after speech has finished. Identical frames share one worker inference, and subscribers cancel independently. Automatic snapshot scans retain the longer detection deadline and run about eight seconds after the previous scan completes while conversation is idle. They can be turned off. Boxes appear on the exact analyzed snapshot, not on moving video.
 5. With `stream: true`, `/api/cooking/message` sends NDJSON records: optional `vision` metadata, `delta`, `done` or `error`. The browser reconstructs fragmented UTF-8, displays replies immediately and speaks complete sentences as they arrive.
 6. New questions cancel stale inference; spoken questions take priority over passive checks. Typed questions work without microphone/camera permissions.
 
@@ -199,7 +214,7 @@ Select **Open full camera view when the call starts** before starting a call, or
 
 OWLv2 scores are not calibrated correctness probabilities. No measured ingredient-accuracy percentage is claimed: clutter, poor light, small/occluded foods, similar herbs, paneer/tofu and unreadable packets remain difficult. The sample kitchen run verifies model execution and coordinate handling, not universal detection accuracy. For reliable results, show one item close-up, inspect competing candidates and confirm uncertain identities verbally.
 
-On this host, the real CPU kitchen-sample checks took approximately 23–24 seconds per detection; the complete visual question including the AI reply took about 43 seconds. These are individual development observations, not a throughput or accuracy benchmark. Faster supported GPU hardware can reduce latency. This implementation does not promise continuous real-time recognition or human-call response times.
+On this host, CPU kitchen-sample checks took approximately 23–24 seconds per detailed detection. Before the reply-budget fix, a complete visual question took about 43 seconds because it waited for detection before running the assistant. After the fix, a warm-model check of the same kitchen image returned the first token in 5.5 seconds and finished in 9.1 seconds, with detailed detection correctly reported as pending. Spoken replies now wait at most the configured detector budget before image inference; detailed recognition still takes its own processing time. Generation/model-loading time remains hardware dependent. These development observations are not throughput or accuracy guarantees.
 
 ### Community and persistence
 
@@ -220,6 +235,9 @@ JSON request bodies are used throughout. Protected endpoints require a bearer to
 | POST | `/api/auth/login` | `{ email, password }` |
 | GET | `/api/auth/me` | Current user; authenticated |
 | POST | `/api/recipe` | `{ dish, ingredients, language, servings, diet, skill }` |
+| POST | `/api/recipe/jobs` | Same recipe payload; returns HTTP 202 with `{ jobId, status }` |
+| GET | `/api/recipe/jobs/:id` | Poll running/succeeded/failed/cancelled state; result/error included when ready |
+| DELETE | `/api/recipe/jobs/:id` | Cancel the corresponding generation subscription |
 | POST | `/api/cooking/prepare` | Warm the call model |
 | POST | `/api/cooking/detect` | `{ sessionId, imageData }`; OWLv2 candidates for a current cooking session |
 | POST | `/api/cooking/start` | `{ recipe }` |
@@ -315,7 +333,13 @@ npm test
 
 The smoke harness checks UI behavior. Test files run in isolated processes so mocked providers, model caches and environment changes do not leak between files. Checks cover recipe validation/normalization, mocked Ollama API integration, vision capabilities, cancellation, streaming, speech buffering and private-file exposure. They require no downloaded models or API keys and do not certify live model quality or MongoDB connectivity.
 
-Additional checks cover worker reuse, frame validation, concurrency, cancellation, deadlines, candidate grounding, final/uncertain speech handling, language voice selection and full-camera view state. Python frame-decoding and inventory checks run with:
+Additional checks cover worker reuse, frame validation, concurrency, cancellation, deadlines, candidate grounding, final/uncertain speech handling, language voice selection and full-camera view state.
+
+Recipe-job tests also cover immediate acknowledgement, polling without repeated generation, transient HTML 504 recovery, cancellation, capacity limits and expiry. Visual-reply tests verify that slow detection respects the reply budget and user cancellation.
+
+Localization checks cover fixed recipe quantities/identity, translated step counts, numeric timing preservation, native-script output and shared English planning. JSON request decoding preserves UTF-8 across HTTP chunks, and JSON replies declare UTF-8 explicitly.
+
+Python frame-decoding and inventory checks run with:
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
@@ -340,6 +364,7 @@ Additional checks cover worker reuse, frame validation, concurrency, cancellatio
 
 - [Ollama chat API](https://docs.ollama.com/api/chat), [streaming](https://docs.ollama.com/capabilities/streaming), [keep-alive](https://docs.ollama.com/faq)
 - [Qwen 2.5](https://ollama.com/library/qwen2.5), [Qwen 3.5](https://ollama.com/library/qwen3.5)
+- [Gemma 3 local model](https://ollama.com/library/gemma3)
 - [YouTube caption authorization](https://developers.google.com/youtube/v3/docs/captions/download)
 - [GitHub CLI repository creation](https://cli.github.com/manual/gh_repo_create)
 - [ngrok setup](https://ngrok.com/docs/start), [agent CLI](https://ngrok.com/docs/gateway/agent/cli)

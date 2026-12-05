@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { needsVisualContext, createSentenceBuffer, readCallStream } from '../src/call-utils.js';
+import { generateRecipeThroughJobs, readApiResponse } from '../src/recipe-client.js';
 
 const source = fs.readFileSync(new URL('../src/main.js', import.meta.url), 'utf8')
   .replace(/^import .*?;\r?\n/gm, '');
@@ -50,6 +51,7 @@ function createUI(fetchImpl, mediaImpl = async () => ({ getTracks: () => [] })) 
   }
   const context = {
     needsVisualContext, createSentenceBuffer, readCallStream,
+    generateRecipeThroughJobs, readApiResponse,
     console, URL, performance, AbortController, Response, TextDecoder,
     SpeechSynthesisUtterance: Utterance, speechSynthesis: speech,
     fetch: fetchImpl,
@@ -177,6 +179,27 @@ test('full-view preference applies when a video call starts and ending releases 
   ui.run('stopAiVideoCall()');
   assert.equal(stopped, true);
   assert.equal(ui.state().cameraFullView, false);
+});
+
+test('voice finishes before a detailed snapshot and the snapshot still updates afterward', async () => {
+  const details = deferred(); const stream = callStream(); const frames = [];
+  const ui = createUI(async (url, options) => {
+    frames.push(JSON.parse(options.body).imageData);
+    if (url.endsWith('/api/cooking/detect')) return details.promise;
+    return stream.response;
+  });
+  ui.run("captureCameraFrame = () => 'data:image/jpeg;base64,aGVsbG8='");
+  const task = ui.run("processCameraMessage('Inspect this ingredient', 'inspect')");
+  stream.send({ type: 'vision', vision: { status: 'pending', message: 'Detailed scan pending.' } });
+  stream.send({ type: 'delta', text: 'It looks like a tomato. ' });
+  stream.send({ type: 'done', aiReply: 'It looks like a tomato.', currentStep: 0 }); stream.close();
+  await until(() => ui.spoken.length === 1, 'Speech waited for the detailed detector.');
+  ui.spoken[0].onend(); await task;
+  assert.equal(ui.state().cameraBusy, false);
+  assert.equal(ui.state().detectionResult, null);
+  details.resolve(Response.json({ width: 100, height: 100, detections: [{ label: 'tomato' }], items: [{ label: 'tomato', visible_count: 1 }] }));
+  await until(() => ui.state().detectionResult?.detections.length === 1, 'Detailed snapshot did not arrive independently.');
+  assert.equal(frames.length, 2); assert.equal(frames[0], frames[1]);
 });
 
 test('cancelling settles pending speech even when speechSynthesis.cancel emits no end event', { timeout: 2000 }, async () => {

@@ -13,6 +13,7 @@ import { getOllamaConfig, getOllamaHealth, warmOllama } from './ai/services/olla
 import { generateChefRecipe } from './ai/services/recipeService.js';
 import { kitchenVision, validateCameraFrame } from './ai/services/kitchenVisionService.js';
 import { getSession } from './ai/services/sessionManager.js';
+import { RecipeJobs } from './ai/services/recipeJobs.js';
 
 loadEnv();
 
@@ -26,6 +27,7 @@ let authStoreMode = String(process.env.AUTH_STORAGE || 'file').toLowerCase();
 let authFileLock = Promise.resolve();
 const authUsersFile = path.resolve(root, '.data', 'auth-users.json');
 const authStoragePreference = String(process.env.AUTH_STORAGE || 'file').toLowerCase();
+const recipeJobs = new RecipeJobs({ generate: generateChefRecipe, format: formatRecipeResponse });
 
 export const server = createServer(async (req, res) => {
   setCors(res);
@@ -69,17 +71,25 @@ export const server = createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/recipe/jobs') {
+      sendJson(res, recipeJobs.create(normalizeRecipeRequest(await readJson(req))), 202);
+      return;
+    }
+    const recipeJobMatch = /^\/api\/recipe\/jobs\/([\w-]+)$/.exec(url.pathname);
+    if (recipeJobMatch && req.method === 'GET') {
+      res.setHeader('Cache-Control', 'no-store');
+      sendJson(res, recipeJobs.get(recipeJobMatch[1])); return;
+    }
+    if (recipeJobMatch && req.method === 'DELETE') {
+      recipeJobs.cancel(recipeJobMatch[1]); sendJson(res, { status: 'cancelled' }); return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/recipe') {
       const payload = normalizeRecipeRequest(await readJson(req));
       const controller = new AbortController();
       res.on('close', () => { if (!res.writableEnded) controller.abort(); });
       const result = await generateChefRecipe(payload, { signal: controller.signal });
-      const recipe = { ...result.recipe, references: result.references, grounding: result.grounding };
-      sendJson(res, {
-        recipe, videos: result.videos || [], usedDemo: false, cached: Boolean(result.cached),
-        integrations: { ollama: 'live', youtube: result.references.length ? 'referenced' : result.videos?.length ? 'tutorials' : 'search' },
-        warnings: result.warnings, grounding: result.grounding
-      });
+      sendJson(res, formatRecipeResponse(result));
       return;
     }
 
@@ -160,8 +170,18 @@ export const server = createServer(async (req, res) => {
 server.listen(port, () => {
   console.log(`Swaad Margdarshak running on http://127.0.0.1:${server.address().port}`);
 });
-server.on('close', () => kitchenVision.stop());
+server.on('close', () => { recipeJobs.close(); kitchenVision.stop(); });
 process.once('exit', () => kitchenVision.stop());
+
+function formatRecipeResponse(result) {
+  return {
+    recipe: { ...result.recipe, references: result.references, grounding: result.grounding },
+    videos: result.videos || [], usedDemo: false, cached: Boolean(result.cached),
+    integrations: { ollama: 'live', youtube: result.references.length ? 'referenced' : result.videos?.length ? 'tutorials' : 'search' },
+    warnings: result.warnings, grounding: result.grounding,
+    ...(result.localization ? { localization: result.localization } : {})
+  };
+}
 
 function loadEnv() {
   const envPath = path.resolve(process.cwd(), '.env');
@@ -181,13 +201,15 @@ function setCors(res) {
 }
 
 function sendJson(res, data, status = 200) {
-  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(data));
 }
 
 function readJson(req) {
   return new Promise((resolve, reject) => {
     let body = '';
+    // Preserve Marathi and other multibyte text across network chunk boundaries.
+    req.setEncoding('utf8');
     req.on('data', (chunk) => {
       body += chunk;
       if (body.length > 8_000_000) req.destroy();
@@ -482,7 +504,7 @@ async function serveStatic(pathname, res) {
 
   try {
     const content = await readFile(filePath);
-    res.writeHead(200, { 'Content-Type': contentType(filePath) });
+    res.writeHead(200, { 'Content-Type': contentType(filePath), 'Cache-Control': 'no-cache' });
     res.end(content);
   } catch {
     sendJson(res, { message: 'Not found' }, 404);

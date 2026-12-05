@@ -1,5 +1,7 @@
 import { needsVisualContext, createSentenceBuffer, readCallStream } from './call-utils.js';
 
+import { generateRecipeThroughJobs, readApiResponse } from './recipe-client.js';
+
 const API_URL = getApiUrl();
 const AUTH_TOKEN_KEY = 'swaad-auth-token';
 const COMMUNITY_PAGE_SIZE = 6;
@@ -1839,32 +1841,29 @@ async function generateRecipe() {
   const controller = new AbortController();
   recipeRequest = controller;
   const started = Date.now();
+  let progressMessage = 'Preparing your recipe';
   state.recipeStatus = 'Generating your recipe...';
   state.error = '';
   render();
   recipeProgressTimer = setInterval(() => {
     const seconds = Math.floor((Date.now() - started) / 1000);
-    state.recipeStatus = `Generating locally - ${seconds}s elapsed`;
+    state.recipeStatus = `${progressMessage} · ${seconds}s elapsed`;
     const status = document.getElementById('recipe-progress');
     if (status) status.textContent = state.recipeStatus;
   }, 1000);
 
   try {
-    const response = await fetch(`${API_URL}/api/recipe`, {
-      method: 'POST',
-      headers: authHeaders(),
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(50000)]),
-      body: JSON.stringify({
+    const data = await generateRecipeThroughJobs({
         ingredients: state.ingredients,
         dish: state.dish,
         language: state.language,
         diet: smartDietForRequest(),
         servings: state.servings,
         skill: 'Beginner'
-      })
+    }, {
+      baseUrl: API_URL, headers: authHeaders(), signal: controller.signal,
+      onProgress: ({ reconnecting }) => { progressMessage = reconnecting ? 'Reconnecting while your recipe continues' : 'Preparing your recipe'; }
     });
-    const data = await readJsonResponse(response);
-    if (!response.ok) throw new Error(data.message || 'Recipe generation failed.');
     if (controller.signal.aborted || recipeRequest !== controller) return;
     state.recipe = data.recipe;
     state.checkedIngredients = [];
@@ -1875,12 +1874,14 @@ async function generateRecipe() {
     const cookingResponse = await fetch(`${API_URL}/api/cooking/start`, {
       method: "POST",
       headers: authHeaders(),
+      signal: controller.signal,
       body: JSON.stringify({
         recipe: data.recipe
       })
     });
 
     const cookingData = await readJsonResponse(cookingResponse);
+    if (controller.signal.aborted || recipeRequest !== controller) return;
 
     if (!cookingResponse.ok) {
       throw new Error(cookingData.message || 'Cooking session could not be started.');
@@ -2038,24 +2039,7 @@ function getApiUrl() {
 }
 
 async function readJsonResponse(response) {
-  const text = await response.text();
-  if (!text.trim()) {
-    return {
-      message: response.ok
-        ? ''
-        : `Server returned ${response.status} ${response.statusText || 'without a response body'}.`
-    };
-  }
-
-  try {
-    return JSON.parse(text);
-  } catch {
-    return {
-      message: response.ok
-        ? 'Server returned an invalid JSON response.'
-        : `Server returned ${response.status} ${response.statusText || 'with an invalid response'}.`
-    };
-  }
+  return readApiResponse(response);
 }
 
 function authHeaders() {
@@ -2118,6 +2102,24 @@ function stopKitchenDetection() {
 function scheduleKitchenDetection(delay = 8000) {
   clearTimeout(detectionTimer);
   if (state.cameraCallActive && state.autoDetect) detectionTimer = setTimeout(scanKitchenFrame, delay);
+}
+function scanReplySnapshot(frame, turn) {
+  const controller = new AbortController(); detectionRequest = controller;
+  // This subscriber may finish after speech. It shares the same server frame
+  // inference with the short-lived evidence subscriber used by the reply.
+  fetch(`${API_URL}/api/cooking/detect`, { method: 'POST', headers: authHeaders(), signal: controller.signal,
+    body: JSON.stringify({ sessionId: state.currentSessionId, imageData: frame })
+  }).then(async (response) => {
+    const data = await readJsonResponse(response);
+    if (!response.ok) throw new Error(data.message || 'Detailed detection is not ready.');
+    if (turn === cameraTurn && !controller.signal.aborted) acceptKitchenDetections(data, frame);
+  }).catch((error) => {
+    if (turn !== cameraTurn || controller.signal.aborted) return;
+    state.detectionStatus = error.message; renderKitchenDetections();
+  }).finally(() => {
+    if (detectionRequest === controller) detectionRequest = null;
+    if (turn === cameraTurn) scheduleKitchenDetection();
+  });
 }
 async function scanKitchenFrame() {
   if (!state.cameraCallActive || !state.autoDetect) return;
@@ -2332,6 +2334,7 @@ async function processCameraMessage(message, mode = 'user') {
   state.cameraBusy = true; state.cameraListening = false; state.cameraTranscript = message;
   state.cameraReply = ''; state.cameraError = ''; state.cameraLatency = '';
   state.cameraStatus = imageData ? 'Inspecting the current camera frame...' : 'Thinking about your question...'; updateCallUI();
+  if (imageData) scanReplySnapshot(imageData, turn);
   const started = performance.now(); let firstToken = false;
   const speech = createCallSpeech(turn);
   try {

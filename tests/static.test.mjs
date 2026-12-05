@@ -9,9 +9,10 @@ test('public server serves browser assets and blocks private project files', asy
   if (!server.listening) await once(server, 'listening');
   const base = `http://127.0.0.1:${server.address().port}`;
 
-  for (const pathname of ['/', '/index.html', '/src/main.js', '/src/call-utils.js', '/src/styles.css', '/src/assets/swaad-maargdarshak-logo.png']) {
+  for (const pathname of ['/', '/index.html', '/src/main.js', '/src/call-utils.js', '/src/recipe-client.js', '/src/styles.css', '/src/assets/swaad-maargdarshak-logo.png']) {
     const response = await fetch(`${base}${pathname}`);
     assert.equal(response.status, 200, pathname);
+    assert.equal(response.headers.get('cache-control'), 'no-cache');
     await response.arrayBuffer();
   }
   for (const pathname of ['/.env', '/%2eenv', '/.data/auth-users.json', '/.git/config', '/server/index.js', '/node_modules/mongodb/package.json', '/package.json', '/README.md', '/src/../.env', '/src/%2e%2e%5c.env', '/src/.private.js']) {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { once } from 'node:events';
 import { readCallStream } from '../src/call-utils.js';
 
@@ -37,6 +37,7 @@ test('recipe and cooking APIs use Ollama and handle provider failures', async (t
   t.after(() => new Promise((resolve) => ollama.close(resolve)));
   process.env.PORT = '0';
   process.env.KITCHEN_VISION_ENABLED = 'false';
+  process.env.OLLAMA_TRANSLATION_MODEL = 'none';
   process.env.OLLAMA_BASE_URL = `http://127.0.0.1:${ollama.address().port}`;
   process.env.OLLAMA_MODEL = 'qwen-test:7b';
   process.env.OLLAMA_VISION_MODEL = 'qwen-vision:test';
@@ -58,6 +59,32 @@ test('recipe and cooking APIs use Ollama and handle provider failures', async (t
     assert.equal(health.aiProvider, 'ollama');
     assert.equal(health.ollama.modelAvailable, true);
     assert.equal(health.groqConfigured, undefined);
+  });
+  await t.test('short recipe job requests return JSON and can be polled to completion', async () => {
+    const started = await post('/api/recipe/jobs', { dish: 'Paneer Curry', ingredients: ['Paneer'], servings: 2, language: 'hi', diet: 'Vegetarian' });
+    assert.equal(started.status, 202); assert.ok(started.body.jobId);
+    let completed;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const response = await fetch(`${base}/api/recipe/jobs/${started.body.jobId}`);
+      assert.match(response.headers.get('cache-control'), /no-store/);
+      completed = await response.json();
+      if (completed.status !== 'running') break;
+    }
+    assert.equal(completed.status, 'succeeded');
+    assert.equal(completed.result.recipe.title, recipe.title);
+  });
+  await t.test('regional ingredient names survive UTF-8 characters split across HTTP chunks', async () => {
+    const body = Buffer.from(JSON.stringify({ dish: 'Paneer Curry', ingredients: ['पनीर', 'Tomato'], servings: 2, language: 'hi', diet: 'Vegetarian' }));
+    const split = body.indexOf(Buffer.from('पनीर')) + 1;
+    const response = await new Promise((resolve, reject) => {
+      const req = httpRequest(`${base}/api/recipe`, { method: 'POST', headers: { 'Content-Type': 'application/json' } }, (res) => {
+        let text = ''; res.setEncoding('utf8'); res.on('data', (chunk) => { text += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode, text }));
+      });
+      req.on('error', reject); req.write(body.subarray(0, split)); req.end(body.subarray(split));
+    });
+    assert.equal(response.status, 200);
+    assert.ok(requests.some((request) => request.body.messages?.some((message) => message.content.includes('पनीर'))));
   });
   await t.test('recipe JSON reaches the app and preserves request context', async () => {
     const result = await post('/api/recipe', { dish: 'Paneer Curry', ingredients: ['Paneer'], servings: 2, language: 'hi', diet: 'Vegetarian' });

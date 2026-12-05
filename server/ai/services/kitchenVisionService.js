@@ -103,17 +103,18 @@ export class KitchenVisionService {
       else { ready.catch(() => {}); throw error(this.state.status === 'unavailable' ? this.state.message : 'Kitchen detector is loading. The camera assistant can still inspect the image.'); }
     }
     signal?.throwIfAborted();
-    if (this.pending) throw error('Kitchen detector is busy with another frame. Try again shortly.', 429);
+    const frameKey = crypto.createHash('sha256').update(imageData).digest('hex');
+    if (this.pending) {
+      if (this.pending.frameKey === frameKey) return this.subscribeFrame(this.pending, signal);
+      throw error('Kitchen detector is busy with another frame. Try again shortly.', 429);
+    }
     const id = crypto.randomUUID();
-    return new Promise((resolve, reject) => {
+    const entry = { id, frameKey };
+    this.pending = entry;
+    entry.promise = new Promise((resolve, reject) => {
       let timer;
-      const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); };
-      const abort = () => {
-        // Keep the worker slot occupied until it finishes, but discard this client's result.
-        signal.removeEventListener('abort', abort); reject(signal.reason);
-      };
-      this.pending = { id, resolve: (value) => { cleanup(); resolve(value); }, reject: (reason) => { cleanup(); reject(reason); } };
-      signal?.addEventListener('abort', abort, { once: true });
+      entry.resolve = (value) => { clearTimeout(timer); resolve(value); };
+      entry.reject = (reason) => { clearTimeout(timer); reject(reason); };
       const configuredTimeout = Number(process.env.KITCHEN_VISION_TIMEOUT_MS);
       timer = setTimeout(() => {
         this.pending?.reject(error('Kitchen detection took too long. Try a smaller, well-lit frame.'));
@@ -121,6 +122,18 @@ export class KitchenVisionService {
         this.stop();
       }, configuredTimeout > 0 && Number.isFinite(configuredTimeout) ? configuredTimeout : this.timeoutMs);
       this.worker.stdin.write(`${JSON.stringify({ id, imageData })}\n`);
+    });
+    entry.promise.catch(() => {});
+    return this.subscribeFrame(entry, signal);
+  }
+  subscribeFrame(entry, signal) {
+    signal?.throwIfAborted();
+    if (!signal) return entry.promise;
+    return new Promise((resolve, reject) => {
+      const cleanup = () => signal.removeEventListener('abort', abort);
+      const abort = () => { cleanup(); reject(signal.reason); };
+      signal.addEventListener('abort', abort, { once: true });
+      entry.promise.then((value) => { cleanup(); resolve(value); }, (reason) => { cleanup(); reject(reason); });
     });
   }
   stop() {
@@ -135,6 +148,21 @@ export class KitchenVisionService {
 }
 
 export const kitchenVision = new KitchenVisionService();
+
+export async function detectKitchenForReply(imageData, { signal, detector = kitchenVision, budgetMs } = {}) {
+  const configured = Number(budgetMs ?? process.env.KITCHEN_VISION_REPLY_BUDGET_MS);
+  const budget = configured > 0 && Number.isFinite(configured) ? configured : 1200;
+  const deadline = AbortSignal.timeout(budget);
+  try {
+    return await detector.detect(imageData, { signal: signal ? AbortSignal.any([signal, deadline]) : deadline });
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (deadline.aborted || error.status === 429) return {
+      status: 'pending', message: 'Detailed ingredient detection is still processing. This reply uses the current camera image.'
+    };
+    return { status: 'unavailable', message: error.publicMessage || 'Ingredient detector unavailable; using the current image only.' };
+  }
+}
 
 export function detectorEvidence(result) {
   if (!result?.detections) return '';

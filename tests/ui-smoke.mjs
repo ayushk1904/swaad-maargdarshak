@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import { needsVisualContext, createSentenceBuffer, readCallStream } from '../src/call-utils.js';
+import { generateRecipeThroughJobs, readApiResponse } from '../src/recipe-client.js';
 
 // Exercise the buildless UI without external services or creating user accounts.
 const elements = new Map();
@@ -15,7 +16,7 @@ const control = (dataset = {}) => ({
   closest() { return this; }
 });
 const context = {
-  needsVisualContext, createSentenceBuffer, readCallStream, console, assert, URL, setTimeout: () => {}, clearTimeout, clearInterval,
+  needsVisualContext, createSentenceBuffer, readCallStream, generateRecipeThroughJobs, readApiResponse, console, assert, URL, setTimeout: () => {}, clearTimeout, clearInterval,
   localStorage: { getItem: () => null },
   window: {
     location: { protocol: 'http:', hostname: '127.0.0.1', origin: 'http://127.0.0.1:8787', port: '8787' },

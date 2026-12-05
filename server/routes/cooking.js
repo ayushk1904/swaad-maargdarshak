@@ -1,7 +1,7 @@
 ﻿import crypto from 'node:crypto';
 import { createSession, getSession, advanceStep, rememberTurn } from '../ai/services/sessionManager.js';
 import { askCookingAgent } from '../ai/agents/cookingAgent.js';
-import { kitchenVision } from '../ai/services/kitchenVisionService.js';
+import { detectKitchenForReply } from '../ai/services/kitchenVisionService.js';
 
 function requestError(status, message) {
   return Object.assign(new Error(message), { status, publicMessage: message });
@@ -75,13 +75,8 @@ export async function handleCookingMessage(sessionId, message, context = {}) {
   try {
     let vision;
     if (context.imageData && context.useKitchenVision) {
-      try {
-        vision = await kitchenVision.detect(context.imageData, { signal });
-        requestContext.detections = vision;
-      } catch (error) {
-        signal.throwIfAborted();
-        vision = { status: 'unavailable', message: error.publicMessage || 'Ingredient detector unavailable; using the current image only.' };
-      }
+      vision = await detectKitchenForReply(context.imageData, { signal });
+      if (vision.detections) requestContext.detections = vision;
       await context.onVision?.(vision);
     }
     const aiResponse = await askCookingAgent(session.recipe, session.currentStep, message.trim(), requestContext);

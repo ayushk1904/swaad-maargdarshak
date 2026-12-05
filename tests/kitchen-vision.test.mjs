@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
-import { KitchenVisionService, validateCameraFrame } from '../server/ai/services/kitchenVisionService.js';
+import { KitchenVisionService, validateCameraFrame, detectKitchenForReply } from '../server/ai/services/kitchenVisionService.js';
 import { buildCookingPrompt } from '../server/ai/prompts/cookingPrompt.js';
 import { readCallStream } from '../src/call-utils.js';
 
 const frame = 'data:image/jpeg;base64,aGVsbG8=';
+const otherFrame = 'data:image/jpeg;base64,d29ybGQ=';
 function setup(t, options = {}) {
   const worker = new EventEmitter();
   worker.stdout = new PassThrough(); worker.stderr = new PassThrough(); worker.requests = [];
@@ -31,7 +32,7 @@ test('detector validates images before starting a worker', async () => {
 test('persistent detector returns boxes and rejects concurrent work instead of queuing frames', async (t) => {
   const { worker, service, ready } = setup(t); await ready;
   const first = service.detect(frame);
-  await assert.rejects(service.detect(frame), (error) => error.status === 429);
+  await assert.rejects(service.detect(otherFrame), (error) => error.status === 429);
   const result = { width: 640, height: 480, detections: [{ label: 'tomato', score: 0.7, box_xyxy: [1, 2, 20, 30] }] };
   worker.send({ id: worker.requests[0].id, type: 'result', result });
   assert.deepEqual(await first, result);
@@ -47,7 +48,7 @@ test('cancelled detection keeps its slot until the worker finishes and discards 
   const pending = service.detect(frame, { signal: controller.signal });
   controller.abort();
   await assert.rejects(pending, { name: 'AbortError' });
-  await assert.rejects(service.detect(frame), (error) => error.status === 429);
+  await assert.rejects(service.detect(otherFrame), (error) => error.status === 429);
   worker.send({ type: 'result', id: worker.requests[0].id, result: { detections: [] } });
   assert.equal(service.status().busy, false);
 });
@@ -57,6 +58,17 @@ test('hung detection stops its worker and releases resources', async (t) => {
   await assert.rejects(service.detect(frame), /too long/);
   assert.equal(worker.killed, true);
   assert.equal(service.status().busy, false);
+});
+
+test('voice and snapshot subscribers share one inference and cancel independently', async (t) => {
+  const { worker, service, ready } = setup(t); await ready;
+  const controller = new AbortController();
+  const voice = service.detect(frame, { signal: controller.signal });
+  const snapshot = service.detect(frame);
+  assert.equal(worker.requests.length, 1);
+  controller.abort(); await assert.rejects(voice, { name: 'AbortError' });
+  worker.send({ id: worker.requests[0].id, type: 'result', result: { detections: [{ label: 'tomato' }] } });
+  assert.equal((await snapshot).detections[0].label, 'tomato');
 });
 
 test('stopping during model loading settles startup and worker failures are actionable', async (t) => {
@@ -86,4 +98,20 @@ test('camera metadata arrives before spoken deltas through the NDJSON parser', a
   const response = new Response('{"type":"vision","vision":{"detections":[]}}\n{"type":"delta","text":"Show me a closer view. "}\n{"type":"done","aiReply":"Show me a closer view."}\n');
   await readCallStream(response, (text) => events.push(['text', text]), (vision) => events.push(['vision', vision]));
   assert.deepEqual(events.map(([type]) => type), ['vision', 'text']);
+});
+
+test('spoken visual replies do not wait for a slow detector and preserve user cancellation', async () => {
+  const detector = { detect: (_frame, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }) };
+  // Keep the test alive while AbortSignal.timeout uses an unreferenced timer.
+  const keeper = setTimeout(() => {}, 1000);
+  try {
+    const result = await detectKitchenForReply(frame, { detector, budgetMs: 20 });
+    assert.equal(result.status, 'pending');
+    assert.match(result.message, /current camera image/);
+    const controller = new AbortController();
+    const pending = detectKitchenForReply(frame, { detector, signal: controller.signal, budgetMs: 500 });
+    controller.abort(); await assert.rejects(pending, { name: 'AbortError' });
+  } finally { clearTimeout(keeper); }
 });

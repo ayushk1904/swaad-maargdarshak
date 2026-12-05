@@ -8,6 +8,7 @@ export function getOllamaConfig() {
   return {
     baseUrl: (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').replace(/\/+$/, ''),
     model: process.env.OLLAMA_MODEL || DEFAULT_MODEL,
+    translationModel: /^(?:none|false)$/i.test(process.env.OLLAMA_TRANSLATION_MODEL || '') ? '' : process.env.OLLAMA_TRANSLATION_MODEL || '',
     visionModel,
     callModel: process.env.OLLAMA_CALL_MODEL || visionModel,
     timeoutMs: positiveInteger(process.env.OLLAMA_TIMEOUT_MS, 300000),
@@ -26,7 +27,7 @@ function ollamaError(message, status = 503) {
 function mapError(error, config, signal) {
   if (signal?.aborted) return signal.reason || new DOMException('Cancelled', 'AbortError');
   if (error.publicMessage) return error;
-  if (error.name === 'TimeoutError' || error.name === 'AbortError') return ollamaError('Ollama took too long to respond. Try a smaller Qwen model or increase OLLAMA_TIMEOUT_MS in .env.');
+  if (error.name === 'TimeoutError' || error.name === 'AbortError') return ollamaError('Ollama took too long to respond. Try a smaller local model or increase OLLAMA_TIMEOUT_MS in .env.');
   if (error instanceof SyntaxError) return ollamaError('Ollama returned an invalid JSON response.', 502);
   return ollamaError(`Cannot connect to Ollama at ${config.baseUrl}. Start Ollama or run "ollama serve", then try again.`);
 }
@@ -34,7 +35,7 @@ function checkProviderError(response, data, model) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw ollamaError('Ollama returned an invalid response object.', 502);
   if (response.ok && !data.error) return;
   if (response.status === 404 && model) throw ollamaError(`Ollama model "${model}" is not installed. Run "ollama pull ${model}", then try again.`);
-  if (/vision|image.*not supported|does not support.*image/i.test(String(data.error))) throw ollamaError('The selected model cannot read camera images. Set OLLAMA_VISION_MODEL to an installed vision-capable Qwen model.');
+  if (/vision|image.*not supported|does not support.*image/i.test(String(data.error))) throw ollamaError('The selected model cannot read camera images. Set OLLAMA_VISION_MODEL to an installed vision-capable model.');
   throw ollamaError(`Ollama could not complete the request: ${String(data.error || response.statusText).slice(0, 300)}`, 502);
 }
 async function requestOllama(path, body, options = {}) {
@@ -67,7 +68,7 @@ export async function chatWithOllama(messages, options = {}) {
   const body = chatBody(messages, options, false);
   const data = await requestOllama('/api/chat', body, { model: body.model, signal: options.signal, timeoutMs: options.timeoutMs });
   const content = data.message?.content;
-  if (typeof content !== 'string' || !content.trim()) throw ollamaError('Ollama returned an empty response. Try again or choose another Qwen model.', 502);
+  if (typeof content !== 'string' || !content.trim()) throw ollamaError('Ollama returned an empty response. Try again or choose another installed model.', 502);
   if (data.done_reason === 'length') throw ollamaError('Ollama reached the response length limit. Try a simpler request.', 502);
   return content.trim();
 }
@@ -121,7 +122,7 @@ async function checkVisionModel(model, signal) {
   const key = `${config.baseUrl}|${model}`;
   if ((visionChecks.get(key) || 0) > Date.now()) return;
   const details = await requestOllama('/api/show', { model }, { model, timeoutMs: 10000, signal });
-  if (!details.capabilities?.includes('vision')) throw ollamaError(`Ollama model "${model}" cannot read camera images. Configure an installed vision-capable Qwen model in OLLAMA_VISION_MODEL.`);
+  if (!details.capabilities?.includes('vision')) throw ollamaError(`Ollama model "${model}" cannot read camera images. Configure an installed vision-capable model in OLLAMA_VISION_MODEL.`);
   visionChecks.set(key, Date.now() + 5 * 60 * 1000);
 }
 async function cookingRequest(prompt, context) {
@@ -162,6 +163,8 @@ export async function getOllamaHealth() {
     const data = await requestOllama('/api/tags', undefined, { timeoutMs: 3000 });
     const names = new Set((data.models || []).flatMap((item) => [item.name, item.model]));
     const installed = (model) => names.has(model) || (!model.includes(':') && names.has(`${model}:latest`));
-    return { available: true, modelAvailable: installed(config.model), visionModelAvailable: installed(config.visionModel) };
-  } catch (error) { return { available: false, modelAvailable: false, visionModelAvailable: false, message: error.publicMessage }; }
+    return { available: true, modelAvailable: installed(config.model), visionModelAvailable: installed(config.visionModel),
+      ...(config.translationModel ? { translationModel: config.translationModel, translationModelAvailable: installed(config.translationModel) } : {}) };
+  } catch (error) { return { available: false, modelAvailable: false, visionModelAvailable: false, message: error.publicMessage,
+    ...(config.translationModel ? { translationModel: config.translationModel, translationModelAvailable: false } : {}) }; }
 }
