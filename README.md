@@ -2,6 +2,10 @@
 
 A multilingual cooking web app with local AI recipe generation, step-by-step guidance, camera-assisted conversations, YouTube tutorial matching, accounts, and a MongoDB-backed community.
 
+[Open the live app](https://circle-nectar-carrousel.ngrok-free.dev) · [GitHub repository](https://github.com/ayushk1904/swaad-maargdarshak)
+
+The public endpoint was verified on 5 December 2026 and forwards to `http://127.0.0.1:8787`. It is available while the host computer, Node server, Ollama and ngrok remain running.
+
 ## Architecture
 
 ```mermaid
@@ -252,6 +256,8 @@ To inspect the current public address locally:
 ```
 
 Open the public URL, then test login and recipe generation. An ngrok visitor interstitial may appear depending on account/plan. The endpoint address is assigned by ngrok; check it again after restarts. **Ctrl+C** in the foreground ngrok terminal stops public access. This link remains usable only while the host and processes are running; it is not permanent GitHub hosting.
+
+The assisted deployment started Node and ngrok as hidden background processes. Their local logs are `.runtime/server.log`, `.runtime/server-error.log`, `.runtime/ngrok.log` and `.runtime/ngrok-error.log`; process IDs are recorded in `.runtime/server.pid` and `.runtime/ngrok.pid`. These files are excluded from Git. Stop the corresponding running instances before starting replacements; otherwise the app port or ngrok endpoint will already be occupied. After a computer restart, start Ollama and use the foreground commands above to bring the app online again.
 
 ### Exposure boundaries
 
